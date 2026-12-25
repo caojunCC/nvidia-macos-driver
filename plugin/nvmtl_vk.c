@@ -5153,11 +5153,13 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
      * WAS: 4 for all, so a buffer upload to a Depth16 texture had its 8-byte rows refused (Dome Keeper's 4x4 Depth16) */
     out->bpp = vkfmt == VK_FORMAT_D16_UNORM ? 2 : vkfmt == VK_FORMAT_S8_UINT ? 1 : 4;
     out->mtl_type = mtl_type == 3 || cube || mtl_type == 8 ? mtl_type : (samples > 1 ? 4 : 2); out->layers = layers; out->mips = mips;
-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, VK_IMAGE_TYPE_2D,
+    const VkImageCreateFlags dflags = (cube || (out->samples == 1 && nvmtl_vk_cube_compat(out->mtl_type, w, h, layers)))
+                                    ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, dflags, VK_IMAGE_TYPE_2D,
         (VkFormat)vkfmt, { w, h, 1 }, mips, layers, (VkSampleCountFlagBits)out->samples, VK_IMAGE_TILING_OPTIMAL,
         NVMTL_DEPTH_USAGE, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
-    out->usage = (uint32_t)ici.usage;
+    out->vkflags = (uint32_t)ici.flags; out->usage = (uint32_t)ici.usage;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
     out->alloc = mr.size;
@@ -7808,20 +7810,27 @@ int nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view)
 int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, void **out, uint32_t *w, uint32_t *h)
 {
     const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+    const uint32_t mip_slices = img->mtl_type == 7 ? ((layers >> level) ? (layers >> level) : 1u) : layers;
     *out = NULL;
-    if (level >= mips || slice >= layers) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
+    if (level >= mips || slice >= mip_slices) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, mip_slices); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
-    if ((mips <= 1 && layers <= 1) || ((depth || img->mtl_type == 7) && !level && !slice)) {
+    const int can_use_own_view = img->mtl_type == 7
+        ? (!(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) && !level && !slice)
+        : (mips <= 1 && layers <= 1);
+    if (can_use_own_view) {
         if (!img->view) { nvlog("encoder: apps2 attachment image has no view — pass REFUSED"); return -1; }
-        if (mips > 1 || layers > 1 || img->mtl_type == 7) { static int said; if (said++ < 4) nvlog("encoder: apps2 a %s attachment at level 0 slice 0 of a %u-level %u-slice image uses the image's own view (as before)", depth ? "depth/stencil" : "3D", mips, layers); }
+        if (img->mtl_type == 7) { static int said; if (said++ < 4) nvlog("encoder: apps2 a 3D attachment at level 0 slice 0 of a %u-level %u-slice image uses the image's own view (no 2D_ARRAY_COMPATIBLE)", mips, layers); }
         *out = img->view; return 0;
     }
-    if (depth) { nvlog("encoder: apps2 a depth/stencil attachment at level %u slice %u is not carried — pass REFUSED", level, slice); return -1; }
+    if (depth) {
+        uint32_t dvt = img->mtl_type <= 1 ? 0u : (img->mtl_type == 4 || img->mtl_type == 8) ? 4u : 2u;
+        void *dv = NULL;
+        if (nvmtl_vk_image_view_create_range_aspect(img, img->fmt, 0, nvmtl_barrier_aspect(img), level, 1, slice, 1, dvt, &dv)) return -1;
+        if (nvmtl_vk_cmd_retire_view(c, dv)) return -1;
+        *out = dv; return 0;
+    }
     if (img->mtl_type == 7 && !(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
         nvlog("encoder: apps2 a 3D attachment at level %u slice %u needs 2D_ARRAY_COMPATIBLE, which this image did not get — pass REFUSED", level, slice);
-        return -1; }
-    if (img->mtl_type == 7 && mips > 1) {
-        nvlog("encoder: apps2 a 3D attachment at level %u slice %u of a %u-level volume is not carried (a mip's depth is not `layers`) — pass REFUSED", level, slice, mips);
         return -1; }
     uint32_t vt = img->mtl_type <= 1 ? 0u : img->mtl_type == 4 ? 4u : 2u;
     void *v = NULL;
@@ -7863,15 +7872,16 @@ int nvmtl_vk_cmd_attachment_view_n(nvk_cmdbuf *c, nvk_image *img, int depth, uin
         return nvmtl_vk_cmd_attachment_view_fmt(c, img, depth, level, slice, vkfmt, a8, out, w, h);
     if (!nlayers) nlayers = 1;
     const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+    const uint32_t mip_slices = img->mtl_type == 7 ? ((layers >> level) ? (layers >> level) : 1u) : layers;
     *out = NULL;
-    if (level >= mips || slice >= layers || nlayers > layers - slice) {
-        nvlog("encoder: par1 attachment level %u slices [%u,%u) is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, slice + nlayers, mips, layers);
+    if (level >= mips || slice >= mip_slices || nlayers > mip_slices - slice) {
+        nvlog("encoder: par1 attachment level %u slices [%u,%u) is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, slice + nlayers, mips, mip_slices);
         return -1; }
     // A layered colour attachment over a 3D texture's depth planes (Metal renderTargetArrayLength > 1 on a 3D texture; Blender
-    // Eevee's volume passes) is a 2D-array view of the 3D image's level 0, which Vulkan allows for an image created
-    // 2D_ARRAY_COMPATIBLE (all our 3D colour images, nvmtl_vk_image_create). Other levels have fewer planes than `layers`.
-    const int vol_layers = img->mtl_type == 7 && !depth && !level && (img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
-    if (img->mtl_type == 7 && !vol_layers) { nvlog("encoder: par1 a %s 3D attachment is not carried — pass REFUSED", depth ? "depth" : level ? "non-zero-level layered" : "layered (not 2D_ARRAY_COMPATIBLE)"); return -1; }
+    // Eevee's volume passes, Three.js VXGI mip slices) is a 2D-array view of that mip level, which Vulkan allows for an image
+    // created 2D_ARRAY_COMPATIBLE (all our 3D colour images, nvmtl_vk_image_create).
+    const int vol_layers = img->mtl_type == 7 && !depth && (img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
+    if (img->mtl_type == 7 && !vol_layers) { nvlog("encoder: par1 a %s 3D attachment is not carried — pass REFUSED", depth ? "depth" : "layered (not 2D_ARRAY_COMPATIBLE)"); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
     void *v = NULL;
     if (depth) {
@@ -12211,8 +12221,13 @@ int nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int 
     if (!img || !out_view || nvmtl_vk_init()) return -1;
     nvk_image format_image = {.fmt = vkfmt};
     if (!aspect || (aspect & ~nvmtl_barrier_aspect(&format_image))) return -1;
-    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
-    if (baseLevel >= mips || baseLayer >= layers) return -1;
+    const uint32_t mips = img->mips ? img->mips : 1;
+    const uint32_t raw_layers = img->layers ? img->layers : 1;
+    if (baseLevel >= mips) return -1;
+    const uint32_t layers = (img->mtl_type == 7 && mtl_view_type != 7)
+                          ? ((raw_layers >> baseLevel) ? (raw_layers >> baseLevel) : 1u)
+                          : raw_layers;
+    if (baseLayer >= layers) return -1;
     if (!levelCount) levelCount = mips - baseLevel;
     if (!layerCount) layerCount = layers - baseLayer;
     if (levelCount > mips - baseLevel) { nvlog("image_view_create(range): levels [%u,%u) is outside the %u level(s)", baseLevel, baseLevel + levelCount, mips); return -1; }
