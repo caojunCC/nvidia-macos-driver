@@ -940,14 +940,21 @@ pub(super) fn build_stage_input(
                 Stage::Vertex => vert.and_then(|meta| meta.declared_descriptor_count(idx)),
                 Stage::Kernel => kern.and_then(|meta| meta.declared_descriptor_count(idx)),
             };
-            // `array<sampler, N>` arrives byval as `[N x ptr addrspace(2)]`: every element is its
-            // own descriptor, at its own sampler index. The plugin's layout declares one sampler
-            // per binding (count 1), so the elements become N sampler variables at consecutive
-            // bindings, and the resource pass turns each constant element load into a load of its
-            // variable. One `[N x sampler]` variable at the first binding compiled, but on NVK its
-            // element 1 read past that count-1 binding and sampled with the wrong sampler (GPU
-            // probe 10-28: linear sampler in slot 1 returned the nearest result).
-            let array_count = declared_count.filter(|count| *count > 1);
+            // `array<sampler, N>` arrives byval as `[N x ptr addrspace(2)]` (including N == 1,
+            // which ANGLE Metal emits for single-element GLSL sampler arrays such as Three.js
+            // `directionalShadowMap[1]`): every element is its own descriptor, at its own sampler
+            // index. The plugin's layout declares one sampler per binding (count 1), so the
+            // elements become N sampler variables at consecutive bindings, and the resource pass
+            // turns each constant element load into a load of its variable. One `[N x sampler]`
+            // variable at the first binding compiled, but on NVK its element 1 read past that
+            // count-1 binding and sampled with the wrong sampler (GPU probe 10-28: linear sampler
+            // in slot 1 returned the nearest result).
+            let llvm_sampler_array_len = ptr_pointee(&defs, *pty)
+                .and_then(|pointee| array_type(&defs, pointee))
+                .map(|(_, length)| length);
+            let array_count = declared_count
+                .filter(|count| *count > 1)
+                .or_else(|| llvm_sampler_array_len.filter(|&len| len == 1));
             if let Some(count) = array_count {
                 let pointee = ptr_pointee(&defs, *pty).ok_or_else(|| {
                     format!("sampler array parameter {pid} type {pty} is not a pointer")

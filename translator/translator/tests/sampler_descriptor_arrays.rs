@@ -276,3 +276,58 @@ fn three_samples_of_one_array_element_behind_a_switch_all_reach_the_sampler_and_
     }
     spirv_val(&spv);
 }
+
+#[test]
+fn single_element_byval_sampler_array_translates_and_binds_slot_zero() {
+    // ANGLE Metal lowers single-light GLSL sampler arrays (`directionalShadowMap[1]`,
+    // `spotLightMap[1]`) to `ptr byval([1 x ptr addrspace(2)])` with AIR descriptor count 1.
+    // Stage input must still lower that parameter as a length-1 SamplerArray so element 0's
+    // load materializes instead of refusing with "exact sampler state was not recovered".
+    let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define <4 x float> @main0(ptr byval([1 x ptr addrspace(1)]) %tex, ptr byval([1 x ptr addrspace(2)]) %samp, <2 x float> %uv) {
+entry:
+  %t0 = getelementptr inbounds [1 x ptr addrspace(1)], ptr %tex, i64 0, i64 0
+  %img = load ptr addrspace(1), ptr %t0, align 8
+  %s0 = getelementptr inbounds [1 x ptr addrspace(2)], ptr %samp, i64 0, i64 0
+  %sm = load ptr addrspace(2), ptr %s0, align 8
+  %res = tail call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %img, ptr addrspace(2) %sm, i32 1, <2 x float> %uv, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %d = extractvalue { float, i8 } %res, 0
+  %v0 = insertelement <4 x float> undef, float %d, i64 0
+  %v1 = insertelement <4 x float> %v0, float %d, i64 1
+  %v2 = insertelement <4 x float> %v1, float %d, i64 2
+  %v3 = insertelement <4 x float> %v2, float 1.000000e+00, i64 3
+  ret <4 x float> %v3
+}
+
+declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @main0, !1, !2}
+!1 = !{!3}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!2 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"array<depth2d<float, sample>, 1>", !"air.arg_name", !"tex"}
+!5 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"array<sampler, 1>", !"air.arg_name", !"samp"}
+!6 = !{i32 2, !"air.fragment_input", !"uv", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+"#;
+    let spv = translate_native_no_retry(ll, Stage::Fragment)
+        .unwrap_or_else(|e| panic!("length-1 byval sampler array must translate: {e}"));
+    let asm = disassemble(&spv).expect("disassemble");
+    let ops = operations(&asm);
+    let dref: Vec<&str> = ops
+        .iter()
+        .filter_map(|(_, body)| {
+            body.strip_prefix("OpImageSampleDref")?.split_whitespace().nth(2).map(bare)
+        })
+        .collect();
+    assert_eq!(dref.len(), 1, "expected 1 depth compare:\n{asm}");
+    let first = metal2vulkan::reflect::sampler_resource_binding(0).expect("sampler band");
+    assert_eq!(
+        sampler_binding_of(&asm, &ops, dref[0]),
+        Some(first),
+        "element 0 of length-1 sampler array must bind to sampler slot 0:\n{asm}"
+    );
+    spirv_val(&spv);
+}
