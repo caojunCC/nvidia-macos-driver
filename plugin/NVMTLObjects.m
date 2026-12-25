@@ -1370,7 +1370,7 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
+    if (cb && r->_surf && ([cb->_surfOverwrites containsObject:r] || [cb->_surfDirty containsObject:r])) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
@@ -1782,15 +1782,27 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     uint32_t lockSeed = 0;
     if (IOSurfaceLock(r->_surf, lockopt, &lockSeed) != kIOReturnSuccess) { nvlog("G13 surface-out: IOSurfaceLock FAILED"); return NO; }
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+    void *base0 = IOSurfaceGetBaseAddress(r->_surf);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
-    int rc = -1;
-    if (base && row && nvmtl_surfout_import()) {
-        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
-        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
-        nvmtl_vk_host_pages_key(0, 0);
+    size_t alloc = IOSurfaceGetAllocSize(r->_surf);
+    size_t rowBytes = (size_t)r->_i.w * (size_t)(r->_i.bpp ? r->_i.bpp : 4);
+    BOOL boundsOk = (base && base0 && (uintptr_t)base >= (uintptr_t)base0 && r->_i.h && row >= rowBytes);
+    size_t off = boundsOk ? (size_t)((uint8_t *)base - (uint8_t *)base0) : 0;
+    if (boundsOk && (off > alloc || rowBytes > alloc - off || (size_t)(r->_i.h - 1) > (alloc - off - rowBytes) / row)) {
+        boundsOk = NO;
     }
-    if (rc) rc = (base && row) ? nvmtl_vk_image_read(r->_q, &r->_i, base, row) : -1;
+    int rc = -1;
+    if (!boundsOk) {
+        nvlog("G13 surface-out: plane %lu bounds invalid under lock (base %p base0 %p row %zu alloc %zu img %ux%u bpp %u) — skipped",
+              (unsigned long)r->_plane, base, base0, row, alloc, r->_i.w, r->_i.h, r->_i.bpp);
+    } else {
+        if (nvmtl_surfout_import()) {
+            nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+            rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, alloc - off, &r->_hostPages);
+            nvmtl_vk_host_pages_key(0, 0);
+        }
+        if (rc) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
+    }
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
     if (nvmtl_plane_seed_on() && !lockopt && unlocked == kIOReturnSuccess && IOSurfaceGetPlaneCount(r->_surf) > 1) {
@@ -3870,7 +3882,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     [self nvmtlCloseVisibility];
     nvmtl_vk_cmd_end_render(&_cb->_c);
     const int cr = nvmtl_vk_fetch_copy(&_cb->_c, &_pass, p->fetch_copy);
-    _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+    _begun = NO; _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep; _visPending = visibility;
     NVMTLRenderPipelineState *resume = _ps;
     if (resume) [self setRenderPipelineState:resume];
     if (!_begun) { nvlog("encoder: the render pass could not RESUME after a fetch copy - the rest of this encoder is not drawn"); return NO; }
@@ -3887,7 +3899,7 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     BOOL visibility = _visActive || _visPending;
     [self nvmtlCloseVisibility];
     nvmtl_vk_cmd_end_render(&_cb->_c);
-    _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+    _begun = NO; _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep; _visPending = visibility;
     nvmtl_vk_barrier_site(NVMTL_BARS_HAZARD_RESTART); nvmtl_vk_cmd_barrier(&_cb->_c);
     NVMTLRenderPipelineState *p = _ps;
     if (p) [self setRenderPipelineState:p];
@@ -3996,7 +4008,7 @@ static void nvmtl_tile_ignored(const char *what) { static _Atomic unsigned n; if
     } else if (nvmtl_vk_pass_kind(&_pass) == 2) {   // no draw yet: the pass's clears have to happen before the tile function reads the attachments
         if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("dispatchThreadsPerTile: the pass's clears FAILED");
     }
-    _pass.load |= keep; _load |= keep;
+    _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep;
     NVMTLComputeCommandEncoder *ce = (NVMTLComputeCommandEncoder *)[_cb computeCommandEncoder];
     [ce setComputePipelineState:cps];
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (_colTex[i]) [ce setTexture:_colTex[i] atIndex:NVMTL_TILE_TEXTURE_BASE + i];
@@ -4208,7 +4220,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         return [self nvmtlSamplePositionError:@"sample positions: unknown depth/stencil store options"];
 
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
-    uint32_t load = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
+    uint32_t load = 0, load_dc = 0, w = UINT32_MAX, h = UINT32_MAX; BOOL any = NO;
     const uint32_t NL = d.renderTargetArrayLength > 1 ? (uint32_t)d.renderTargetArrayLength : 1u;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
@@ -4230,7 +4242,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         MTLClearColor cc = ca.clearColor;   // an A8 target keeps Metal's alpha in its red lane, its clear too
         _pass.clear[i][0] = ta8 ? (float)cc.alpha : (float)cc.red; _pass.clear[i][1] = (float)cc.green; _pass.clear[i][2] = (float)cc.blue; _pass.clear[i][3] = (float)cc.alpha;
         if (ta8 == 2) { _pass.clear[i][0] = (float)cc.alpha; _pass.clear[i][1] = (float)cc.red; _pass.clear[i][2] = (float)cc.green; _pass.clear[i][3] = (float)cc.blue; }   // ARGB8 stored as RGBA8
-        if (nvmtl_load_keeps(ca.loadAction)) load |= NVMTL_LOAD_COLOUR(i);
+        if (nvmtl_load_keeps(ca.loadAction)) {
+            load |= NVMTL_LOAD_COLOUR(i);
+            if (ca.loadAction == MTLLoadActionDontCare) load_dc |= NVMTL_LOAD_COLOUR(i);
+        }
         if (cw < w) w = cw;
         if (ch < h) h = ch;
         any = YES;
@@ -4250,7 +4265,15 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, r->_baseLevel + (uint32_t)ca.resolveLevel, r->_baseSlice + (uint32_t)ca.resolveSlice, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
             _pass.res[i] = [r nvi]; _pass.resw[i] = rw; _pass.resh[i] = rh;
             _pass.resfmt[i] = rvk;
-            if (i) { [cb->_resources addObject:r]; NVMTLTexture *rs = r->_parent ? r->_parent : r; if (rs->_surf) nvmtl_surf_dirty(cb, rs); }
+            [cb->_resources addObject:r];
+            NVMTLTexture *rs = r->_parent ? r->_parent : r;
+            if (rs->_surf) {
+                nvmtl_surf_dirty(cb, rs);
+                if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve)
+                    && nvmtl_surface_full_overwrite(rs, MTLRegionMake2D(0, 0, rw, rh), ca.resolveLevel, ca.resolveSlice)) {
+                    nvmtl_surface_overwrite_recorded(cb, rs);
+                }
+            }
         }
     }
     MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment; MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
@@ -4284,8 +4307,14 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (dw < w) w = dw;
         if (dh < h) h = dh;
         any = YES;
-        if (da.texture && nvmtl_load_keeps(da.loadAction)) load |= NVMTL_LOAD_DEPTH;
-        if (sa.texture && nvmtl_load_keeps(sa.loadAction)) load |= NVMTL_LOAD_STENCIL;
+        if (da.texture && nvmtl_load_keeps(da.loadAction)) {
+            load |= NVMTL_LOAD_DEPTH;
+            if (da.loadAction == MTLLoadActionDontCare) load_dc |= NVMTL_LOAD_DEPTH;
+        }
+        if (sa.texture && nvmtl_load_keeps(sa.loadAction)) {
+            load |= NVMTL_LOAD_STENCIL;
+            if (sa.loadAction == MTLLoadActionDontCare) load_dc |= NVMTL_LOAD_STENCIL;
+        }
     }
     _pass.clear_depth = (float)da.clearDepth; _pass.clear_stencil = sa.clearStencil;
     const NSUInteger rtW = NVMTL_SINCE(10.15, NSUInteger, d.renderTargetWidth, 0), rtH = NVMTL_SINCE(10.15, NSUInteger, d.renderTargetHeight, 0);
@@ -4301,7 +4330,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     }
     if (rtW && rtW < w) w = (uint32_t)rtW;
     if (rtH && rtH < h) h = (uint32_t)rtH;
-    _pass.load = _load = load; _pass.w = w; _pass.h = h; _pass.layers = NL;
+    _pass.load = _load = load; _pass.load_dontcare = load_dc; _pass.w = w; _pass.h = h; _pass.layers = NL;
     { static uint32_t seen[16]; static unsigned nseen;
       const uint32_t shape = (uint32_t)d.colorAttachments[0].loadAction
                            | ((uint32_t)(da.texture ? da.loadAction + 1 : 0) << 4)
@@ -4440,7 +4469,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep; _visPending = visibility;
         static _Atomic unsigned long long transitions; const unsigned long long k = atomic_fetch_add(&transitions, 1) + 1;
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
                                  k, keep, _passSig.ncol, _passSig.has_depth, _passSig.samples, p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?");
@@ -4847,7 +4876,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep; _visPending = visibility;
     }
     for (NSUInteger k = 0; k < cands.count; k++) {
         const uint64_t token = k ? ((id<MTLRenderPipelineState>)cands[k]).gpuResourceID._impl : 0;
@@ -4953,7 +4982,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _pass.load |= keep; _pass.load_dontcare &= ~keep; _load |= keep; _visPending = visibility;
     }
     if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DRAW)) { nvlog("executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
     if (_ps) [self setRenderPipelineState:_ps];   // begins the pass again with the attachments kept
@@ -5146,8 +5175,8 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     for (NSUInteger i = 0; i < n && !targets; i++) {
         if (![(id)r[i] isKindOfClass:[NVMTLTexture class]]) continue;
         nvk_image *img = [(NVMTLTexture *)r[i] nvi];
-        targets = img == _pass.ds;
-        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k];
+        targets = img == _pass.ds || img == _pass.dres;
+        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k] || img == _pass.res[k];
     }
     [self nvmtlBarrierOnTargets:targets];
 }
@@ -5227,8 +5256,15 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
     if (resolve && !planned) { nvmtl_apps1_resolve_miss++; static int said; if (said++ < 4)
         nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the pass began with no resolve texture on that slot: resolve NOT applied (apps3)", (unsigned long)a, (unsigned long)i); }
-    else if (!resolve && planned) { nvmtl_apps1_resolve_extra++; static int said; if (said++ < 4)
-        nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the resolve planned for MTLStoreActionUnknown stays: the resolve texture IS written", (unsigned long)a, (unsigned long)i); }
+    else if (!resolve && planned) {
+        if (!_begun && i < NVMTL_NCOL) {
+            _pass.res[i] = NULL; _pass.resview[i] = NULL; _pass.resw[i] = 0; _pass.resh[i] = 0; _pass.resfmt[i] = 0;
+            if (i == 0) _resolve = nil;
+        } else {
+            nvmtl_apps1_resolve_extra++; static int said; if (said++ < 4)
+                nvlog("encoder: apps1 setColorStoreAction:%lu atIndex:%lu — the resolve planned for MTLStoreActionUnknown stays: the resolve texture IS written", (unsigned long)a, (unsigned long)i);
+        }
+    }
 }
 - (void)setDepthStoreAction:(MTLStoreAction)a {
     if (a == MTLStoreActionCustomSampleDepthStore) _pass.depth_store_options |= MTLStoreActionOptionCustomSamplePositions;
@@ -7425,6 +7461,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
       { NVMTLTexture *r = t->_parent ?: t;
         if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
         else if (!rc && !vol && !t->_parent && !r->_mipsWritten && t.mipmapLevelCount > 1 && !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1
+                 && nvmtl_vk_format_can_gen_mipmaps([t nvi]->fmt)
                  && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
