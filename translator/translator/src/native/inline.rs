@@ -2736,7 +2736,7 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
         let derived = if let Some(cast) = rest.strip_prefix("bitcast ptr ") {
             let Some(base) = cast.strip_suffix(" to ptr").map(str::trim) else { continue };
             let Some(base) = addrs.get(base) else { continue };
-            if base.path.is_empty() {
+            if base.path.is_empty() && !pointer_access_only(&f.body, name) {
                 continue; // the object itself, as lifetime markers take it
             }
             Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path: base.path.clone(), ty: base.ty.clone(), inbounds: base.inbounds }
@@ -3465,5 +3465,59 @@ mod return_use_tests {
             assert!(result.contains("extractvalue { i32, i32 } %.inl0.pair, 0"), "{result}");
             assert!(result.contains("insertvalue { i32, i32 } zeroinitializer, i32 37, 0"), "{result}");
         }
+    }
+}
+
+#[cfg(test)]
+mod root_bitcast_field_tests {
+    use super::inline_and_forward_object_fields;
+
+    #[test]
+    fn root_alloca_pointer_bitcast_forwards_first_element_without_rewriting_lifetime_cast() {
+        let ll = r#"%struct.ANGLE_TextureEnvs = type { %"struct.metal::array" }
+%"struct.metal::array" = type { [2 x %struct.ANGLE_TextureEnv] }
+%struct.ANGLE_TextureEnv = type { ptr, ptr }
+%"struct.metal::texture2d" = type { ptr addrspace(1) }
+
+define internal fastcc void @helper(ptr %envs, ptr %out) {
+entry:
+  %tex0_ptr = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 0, i32 0
+  %p0 = load ptr, ptr %tex0_ptr, align 8
+  %t0 = getelementptr inbounds %"struct.metal::texture2d", ptr %p0, i64 0, i32 0
+  %img0 = load ptr addrspace(1), ptr %t0, align 8
+  store ptr addrspace(1) %img0, ptr %out, align 8
+  ret void
+}
+
+define void @main0(ptr byval([2 x ptr addrspace(1)]) %tex_arr, ptr %out) {
+entry:
+  %envs = alloca %struct.ANGLE_TextureEnvs, align 8
+  %lt = bitcast ptr %envs to ptr
+  call void @llvm.lifetime.start.p0(i64 32, ptr nonnull %lt)
+  %slot0 = bitcast ptr %envs to ptr
+  store ptr %tex_arr, ptr %slot0, align 8
+  call fastcc void @helper(ptr %envs, ptr %out)
+  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull %lt)
+  ret void
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @main0, !1, !1}
+!1 = !{}
+"#;
+        let out = inline_and_forward_object_fields(ll).expect("should inline and forward slot 0");
+        assert!(out.contains("%lt = bitcast ptr %envs to ptr"), "lifetime bitcast must stay untouched:\n{out}");
+        assert!(
+            out.contains("%slot0 = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 0, i32 0"),
+            "root pointer-store bitcast must canonicalize to first pointer field:\n{out}"
+        );
+        assert!(
+            !out.contains("= load ptr, ptr %.inl0.tex0_ptr"),
+            "slot 0 pointer load must be forwarded:\n{out}"
+        );
+        assert!(
+            out.contains("getelementptr inbounds [2 x ptr addrspace(1)], ptr %tex_arr, i64 0, i64 0"),
+            "forwarded texture element 0 must canonicalize into byval array:\n{out}"
+        );
     }
 }
