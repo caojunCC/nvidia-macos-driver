@@ -334,6 +334,8 @@ impl Emitter {
     ) -> bool {
         self.bda_device_pointers
             && matches!(result_ty, LlType::Ptr(1 | 2))
+            && !self.opaque_resource_pointers.contains(result_name)
+            && !self.opaque_sampler_pointers.contains(result_name)
             && self.bda_forward_addresses.contains(result_name)
     }
 

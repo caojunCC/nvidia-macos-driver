@@ -254,27 +254,17 @@ fn translate_with_pointer_retry(
             dump_retry_ll(retry);
             let how = if inlined.is_some() { "with helpers inlined and object fields forwarded" }
                       else { "with argument-buffer samplers from the sampler heap" };
-            // Call-crossing and local-object pointer-placeholder failures (including ANGLE's TextureEnvs
-            // arrays) typically hold direct [[sampler]] arguments rather than argument-buffer samplers;
-            // in the sampler-heap / raw-buffers-first mode their inlined uniform-buffer reads can come
-            // out as null constants (#419), so try the ordinary translation first and fall back to
-            // argument-buffer samplers only if that refuses.
-            let ordinary_first = e.contains("owned OpFunctionCall argument type disagrees")
-                || e.contains("owned IAdd operands do not match")
-                || e.contains("references undefined id")
-                || e.contains("pointer placeholder");
-            if ordinary_first {
-                if let Some(text) = inlined.as_deref() {
-                    if let Ok(v) = translate(text) { return Ok(v); }
-                }
+            // When inlining + local field forwarding rewrote the module, try ordinary translation
+            // first (typed buffers + direct [[sampler]] parameters). ANGLE/WebGL2 shaders pass
+            // direct [[sampler]] handles through local ANGLE_TextureEnvs objects alongside
+            // air.indirect_buffer UBOs; running with_argument_buffer_samplers first enables
+            // RAW_BUFFERS_FIRST and turns indirect UBO loads into null constants (#419).
+            // Modules whose samplers actually reside in argument buffers (e.g. Blender Eevee)
+            // refuse under ordinary translation and fall through to with_argument_buffer_samplers.
+            if let Some(text) = inlined.as_deref() {
+                if let Ok(v) = translate(text) { return Ok(v); }
             }
             metal2vulkan::with_argument_buffer_samplers(|| translate(retry))
-                // Forwarding can hand the entry's own [[sampler]] straight to the sample call, the shape Metal's inliner
-                // leaves; such a module reads no sampler from an argument buffer, so it gets the ordinary translation.
-                .or_else(|e2| match inlined.as_deref() {
-                    Some(text) => translate(text).map_err(|e3| format!("{e2}; as ordinary samplers: {e3}")),
-                    None => Err(e2),
-                })
                 .map_err(|e2| format!("{e}; retry {how}: {e2}"))
         }
         Err(e) => Err(e),

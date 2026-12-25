@@ -2196,7 +2196,10 @@ impl Emitter {
                     );
                     return Ok(());
                 }
-                if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
+                if self.bda_device_pointers
+                    && !self.opaque_resource_pointers.contains(&name)
+                    && !self.opaque_sampler_pointers.contains(&name)
+                {
                     if let LlType::Ptr(1 | 2) = result_ty {
                         let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
                         self.emit_raw_load(addr, &LlType::Int(64), &raw, load.align, instructions)?;

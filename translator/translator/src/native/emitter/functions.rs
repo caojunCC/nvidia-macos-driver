@@ -1457,11 +1457,13 @@ impl Emitter {
                 }
             }
             self.bda_pointer_tables = table_yes.difference(&table_no).cloned().collect();
+            let mut opaque_handles = self.opaque_resource_pointers.clone();
+            opaque_handles.extend(self.opaque_sampler_pointers.iter().cloned());
             self.bda_forward_addresses
                 .extend(bda_forward_address_values(
                     &tir,
                     &seeds,
-                    &self.opaque_resource_pointers,
+                    &opaque_handles,
                 ));
         }
         let mut use_counts = HashMap::<String, usize>::default();
