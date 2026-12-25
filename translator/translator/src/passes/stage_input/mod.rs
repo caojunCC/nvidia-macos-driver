@@ -1,6 +1,7 @@
 use super::*;
 use crate::meta::{primitive_air_type_from_name, ExecutionGroupFact};
 use crate::passes::access::{is_unsigned_byte_scalar, single_member_array_scalar_elem};
+use crate::passes::rewrites::{combined_value_defs, const_u32, decompose_flattened_struct_index};
 use crate::passes::air_calls::subgroup_local_invocation_id_input_var;
 use crate::passes::stage_output::handle_static_sampler;
 mod decorations;
@@ -30,6 +31,103 @@ pub(in crate::passes) use air_layout::*;
 const DEFAULT_WORKGROUP_MEMORY_ELEMENTS: u32 = 512;
 
 const MAX_WORKGROUP_MEMORY_BYTES: u32 = 32768;
+
+fn air_type_size_align(ty: &AirType) -> (u32, u32) {
+    match ty {
+        AirType::Scalar(s) => {
+            let sz = match s {
+                AirScalar::UChar | AirScalar::Bool => 1,
+                AirScalar::Half | AirScalar::UShort | AirScalar::SShort => 2,
+                AirScalar::Float | AirScalar::UInt | AirScalar::SInt => 4,
+                AirScalar::ULong | AirScalar::SLong => 8,
+            };
+            (sz, sz)
+        }
+        AirType::Vec { scalar, lanes } => {
+            let (sz, _) = air_type_size_align(&AirType::Scalar(*scalar));
+            let align = if *lanes == 3 { sz * 4 } else { sz * *lanes };
+            (sz * *lanes, align)
+        }
+        AirType::PackedVec { scalar, lanes } => {
+            let (sz, _) = air_type_size_align(&AirType::Scalar(*scalar));
+            (sz * *lanes, sz)
+        }
+        AirType::Array { elem, len } => {
+            let (es, ea) = air_type_size_align(elem);
+            let stride = round_up(es, ea.max(1));
+            (stride.saturating_mul(*len), ea.max(1))
+        }
+        AirType::Matrix { scalar, cols, rows } => {
+            let (cs, ca) = air_type_size_align(&AirType::Vec {
+                scalar: *scalar,
+                lanes: *rows,
+            });
+            let stride = round_up(cs, ca.max(1));
+            (stride.saturating_mul(*cols), ca.max(1))
+        }
+        AirType::Struct(members) => {
+            let mut end = 0u32;
+            let mut max_align = 1u32;
+            for m in members {
+                let (ms, ma) = air_type_size_align(&m.ty);
+                max_align = max_align.max(ma.max(1));
+                end = end.max(m.offset.saturating_add(ms));
+            }
+            (round_up(end, max_align), max_align)
+        }
+        AirType::Opaque { size } => (*size, (*size).clamp(1, 16)),
+    }
+}
+
+fn raw_workgroup_layout_is_rewritable(
+    ctx: &Ctx,
+    entry_idx: usize,
+    pid: Word,
+    defs: &HashMap<Word, Instruction>,
+    layout: &AirType,
+) -> bool {
+    let AirType::Struct(members) = layout else {
+        return false;
+    };
+    let leaf_count = members.len() as u32;
+    if leaf_count <= 1 {
+        return false;
+    }
+    let Some(first_scalar) = members.first().and_then(|m| match m.ty {
+        AirType::Scalar(s @ (AirScalar::UInt | AirScalar::SInt | AirScalar::Float)) => Some(s),
+        _ => None,
+    }) else {
+        return false;
+    };
+    if !members.iter().enumerate().all(|(i, m)| {
+        m.offset == (i as u32) * 4 && matches!(m.ty, AirType::Scalar(s) if s == first_scalar)
+    }) {
+        return false;
+    }
+    let value_defs = combined_value_defs(ctx, entry_idx);
+    let mut saw_chain = false;
+    for blk in &ctx.module.functions[entry_idx].blocks {
+        for inst in &blk.instructions {
+            if !matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) {
+                continue;
+            }
+            if inst.operands.first() != Some(&Operand::IdRef(pid)) {
+                continue;
+            }
+            saw_chain = true;
+            let [Operand::IdRef(_), Operand::IdRef(flat_index)] = inst.operands.as_slice() else {
+                return false;
+            };
+            if const_u32(defs, *flat_index).is_none()
+                && decompose_flattened_struct_index(defs, &value_defs, *flat_index, leaf_count)
+                    .is_none()
+            {
+                return false;
+            }
+        }
+    }
+    saw_chain
+}
 
 fn workgroup_array_elements(
     ctx: &Ctx,
@@ -1019,18 +1117,30 @@ pub(super) fn build_stage_input(
         } else if is_threadgroup_buffer {
             let pointee = ptr_pointee(&defs, *pty)
                 .ok_or_else(|| format!("threadgroup param {pid} type {pty} is not a pointer"))?;
-            let layout_ty = kern
-                .and_then(|m| m.layout_of(idx))
-                .map(|layout| build_workgroup_air_type(ctx, layout));
+            let raw_candidate = is_raw_workgroup_array(&defs, pointee)
+                .then(|| array_type(&defs, pointee))
+                .flatten();
+            let kern_layout = kern.and_then(|m| m.layout_of(idx));
+            let adopt_layout = kern_layout.is_some_and(|layout| {
+                raw_candidate.is_none()
+                    || raw_workgroup_layout_is_rewritable(ctx, entry_idx, *pid, &defs, layout)
+            });
+            let layout_ty = adopt_layout
+                .then(|| kern_layout.map(|layout| build_workgroup_air_type(ctx, layout)))
+                .flatten();
+            let raw = (!adopt_layout).then_some(raw_candidate).flatten();
             let metal_index = kern.and_then(|m| match m.role_of(idx) {
                 Some(KernRole::Buffer(index)) => Some(*index),
                 _ => None,
             });
-            let raw = (layout_ty.is_none() && is_raw_workgroup_array(&defs, pointee))
-                .then(|| array_type(&defs, pointee))
-                .flatten();
             let (element_ty, default_elements) = match raw {
-                Some((elem, len)) => (elem, len),
+                Some((elem, len)) => {
+                    let layout_words = kern
+                        .and_then(|m| m.layout_of(idx))
+                        .map(|layout| air_type_size_align(layout).0.div_ceil(4))
+                        .unwrap_or(0);
+                    (elem, len.max(layout_words))
+                }
                 None => (
                     layout_ty.unwrap_or(pointee),
                     DEFAULT_WORKGROUP_MEMORY_ELEMENTS,
@@ -1044,7 +1154,7 @@ pub(super) fn build_stage_input(
                 *pid,
                 default_elements,
             )?;
-            let array_ty = if elements == default_elements && raw.is_some() {
+            let array_ty = if raw.is_some_and(|(_, len)| elements == len) {
                 pointee
             } else {
                 ctx.ty_array(element_ty, elements)
@@ -3286,6 +3396,96 @@ mod tests {
                 .and_then(|instruction| instruction.result_type),
             Some(pointee(3)),
             "pre-existing aggregate values follow the unlaid Function type"
+        );
+    }
+
+    #[test]
+    fn split_explicit_layout_aliases_repoints_value_structs_and_constant_composites() {
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(20));
+        module.types_global_values = vec![
+            ty(
+                Op::TypeInt,
+                1,
+                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+            ),
+            ty(Op::TypeStruct, 2, vec![Operand::IdRef(1)]),
+            ty(
+                Op::TypePointer,
+                3,
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(2),
+                ],
+            ),
+            ty(
+                Op::TypePointer,
+                4,
+                vec![
+                    Operand::StorageClass(StorageClass::StorageBuffer),
+                    Operand::IdRef(2),
+                ],
+            ),
+            Instruction::new(
+                Op::Variable,
+                Some(4),
+                Some(5),
+                vec![Operand::StorageClass(StorageClass::StorageBuffer)],
+            ),
+            ty(Op::TypeStruct, 8, vec![Operand::IdRef(2), Operand::IdRef(1)]),
+            Instruction::new(Op::ConstantNull, Some(2), Some(6), vec![]),
+            Instruction::new(Op::ConstantNull, Some(1), Some(7), vec![]),
+            Instruction::new(
+                Op::ConstantComposite,
+                Some(8),
+                Some(9),
+                vec![Operand::IdRef(6), Operand::IdRef(7)],
+            ),
+        ];
+
+        let mut defs = module
+            .types_global_values
+            .iter()
+            .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
+            .collect::<HashMap<_, _>>();
+        let mut ctx = Ctx::new(module);
+        split_explicit_layout_type_aliases(&mut ctx, &[(5, 2)], &mut defs);
+
+        let unlaid_inner = match defs.get(&3).and_then(|inst| inst.operands.get(1)) {
+            Some(Operand::IdRef(pointee)) => *pointee,
+            _ => panic!("Function pointer pointee"),
+        };
+        assert_ne!(unlaid_inner, 2);
+        let value_struct_member0 = match defs.get(&8).and_then(|inst| inst.operands.first()) {
+            Some(Operand::IdRef(member)) => *member,
+            _ => panic!("value struct member 0"),
+        };
+        assert_eq!(
+            value_struct_member0, unlaid_inner,
+            "non-laid-out value struct must repoint member to unlaid clone so ConstantComposite stays typed"
+        );
+        let null_ty = ctx
+            .module
+            .types_global_values
+            .iter()
+            .find(|inst| inst.result_id == Some(6))
+            .and_then(|inst| inst.result_type);
+        assert_eq!(null_ty, Some(unlaid_inner));
+        let clone_pos = ctx
+            .module
+            .types_global_values
+            .iter()
+            .position(|inst| inst.result_id == Some(unlaid_inner))
+            .expect("unlaid clone emitted");
+        let value_struct_pos = ctx
+            .module
+            .types_global_values
+            .iter()
+            .position(|inst| inst.result_id == Some(8))
+            .expect("value struct present");
+        assert!(
+            clone_pos < value_struct_pos,
+            "unlaid clone must precede value struct referencing it"
         );
     }
 

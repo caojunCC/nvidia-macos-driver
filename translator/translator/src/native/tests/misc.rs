@@ -1050,6 +1050,50 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 }
 
 #[test]
+fn native_partial_zero_memset_via_first_i8_field_gep_clears_prefix_fields() {
+    // Clang SROA/InstCombine turns memset(%v, 0, 16) into memset(gep %Hit, %v, 0, 0, 0, 16)
+    // when field 0 is an i8 bool. Clearing via the enclosing struct avoids invalid i8 GEP
+    // striding across heterogenous struct fields (WebGPU pathtracer compute kernel).
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Hit = type { i8, i32, float, float, float }
+
+define void @main() {
+entry:
+  %hit = alloca %Hit, align 4
+  %f0 = getelementptr inbounds %Hit, ptr %hit, i64 0, i32 0
+  call void @llvm.memset.p0.i64(ptr align 4 %f0, i8 0, i64 16, i1 false)
+  ret void
+}
+
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_i8_field_struct_memset_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
+    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+        .expect("interface transform")
+        .assemble()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect::<Vec<_>>();
+    let asm = disassemble(&out).expect("disassemble transformed");
+    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
+    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    assert!(!asm.contains("llvm.memset"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
 fn native_command_encoder_helpers_are_refused_rather_than_dropped() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -1393,4 +1437,50 @@ entry:
             .any(|line| line.starts_with(&format!("{widened} = OpConstant "))),
         "the supplied ushort bits must reach the widening as a half literal: {asm}"
     );
+}
+
+#[test]
+fn native_raw_workgroup_param_keeps_u32_array_despite_struct_metadata() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+
+%"struct.tg_wrap" = type { [512 x i32] }
+
+define void @main(ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %lid) {
+entry:
+  %gep = getelementptr inbounds [512 x i32], ptr addrspace(3) %tg, i64 0, i32 %lid
+  store i32 %lid, ptr addrspace(3) %gep, align 4
+  %val = load i32, ptr addrspace(3) %gep, align 4
+  store i32 %val, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @main, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 2048, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"tg_wrap", !"air.struct_type_info", !6}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}
+!6 = !{i32 0, i32 4, i32 512, !"uint", !"data"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_raw_wg_struct_meta_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let out = crate::translate_sanitized_native_with_options(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions::default(),
+    )
+    .expect("raw workgroup array with struct metadata must translate cleanly");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+    }
 }

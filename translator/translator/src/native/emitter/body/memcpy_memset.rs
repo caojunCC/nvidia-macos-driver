@@ -876,6 +876,9 @@ impl Emitter {
                 return Ok(true);
             }
         }
+        if self.emit_enclosing_struct_zero_memset(&call.args[0], len, instructions)? {
+            return Ok(true);
+        }
         if self.emit_byte_pointer_zero_memset(&call.args[0], len, instructions)? {
             return Ok(true);
         }
@@ -890,10 +893,11 @@ impl Emitter {
             };
             let storage = self.pointer_storage_for(&call.args[0].value, addrspace)?;
             let base = self.value_id(&call.args[0].value, &call.args[0].ty)?;
-            if self.emit_typed_zero_prefix(
+            if self.emit_typed_zero_range(
                 base,
                 storage,
                 &storage_pointee,
+                0,
                 0,
                 len,
                 &mut Vec::new(),
@@ -917,6 +921,42 @@ impl Emitter {
             vec![Operand::IdRef(ptr), Operand::IdRef(zero)],
         ));
         Ok(true)
+    }
+
+    fn emit_enclosing_struct_zero_memset(
+        &mut self,
+        dst: &TypedValue,
+        len: u64,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let Some(pointee) = self.pointer_pointee_for_value(&dst.value)? else {
+            return Ok(false);
+        };
+        let storage_pointee = function_storage_local_type(&pointee);
+        let (size, _) = self.raw_type_size_align(&storage_pointee)?;
+        if len <= size {
+            return Ok(false);
+        }
+        staged_emit(instructions, |instructions| {
+            let Some((base, storage, parent_ty, start)) =
+                self.leaf_memcpy_side(dst, len, instructions)?
+            else {
+                return Ok(false);
+            };
+            let Some(end) = start.checked_add(len) else {
+                return Ok(false);
+            };
+            self.emit_typed_zero_range(
+                base,
+                storage,
+                &parent_ty,
+                0,
+                start,
+                end,
+                &mut Vec::new(),
+                instructions,
+            )
+        })
     }
 
     fn emit_element_run_zero_memset(
@@ -948,12 +988,13 @@ impl Emitter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_typed_zero_prefix(
+    fn emit_typed_zero_range(
         &mut self,
         base: Word,
         storage: StorageClass,
         ty: &LlType,
         offset: u64,
+        start: u64,
         end: u64,
         indices: &mut Vec<Word>,
         instructions: &mut Vec<Instruction>,
@@ -961,13 +1002,13 @@ impl Emitter {
         staged_emit(instructions, |instructions| {
             let ty = function_storage_local_type(&self.resolve_type(ty)?);
             let (size, _) = self.raw_type_size_align(&ty)?;
-            if size == 0 || offset >= end {
+            let Some(object_end) = offset.checked_add(size) else {
+                return Ok(false);
+            };
+            if size == 0 || offset >= end || object_end <= start {
                 return Ok(true);
             }
-            if offset
-                .checked_add(size)
-                .is_some_and(|object_end| object_end <= end)
-            {
+            if offset >= start && object_end <= end {
                 let pointer = if indices.is_empty() {
                     base
                 } else {
@@ -1000,7 +1041,7 @@ impl Emitter {
                             self.raw_struct_member(&fields, index as u64)?;
                         let index = self.const_uint(index as u32)?;
                         indices.push(index);
-                        let supported = self.emit_typed_zero_prefix(
+                        let supported = self.emit_typed_zero_range(
                             base,
                             storage,
                             &field,
@@ -1008,6 +1049,7 @@ impl Emitter {
                                 "native emitter: partial memset struct offset overflows u64"
                                     .to_string()
                             })?,
+                            start,
                             end,
                             indices,
                             instructions,
@@ -1033,11 +1075,12 @@ impl Emitter {
                                 "native emitter: partial memset aggregate offset overflows u64"
                                     .to_string()
                             })?;
-                        let supported = self.emit_typed_zero_prefix(
+                        let supported = self.emit_typed_zero_range(
                             base,
                             storage,
                             &elem,
                             element_offset,
+                            start,
                             end,
                             indices,
                             instructions,
@@ -1120,6 +1163,9 @@ impl Emitter {
             return Ok(false);
         };
         let storage = self.pointer_storage_for(&dst.value, addrspace)?;
+        if len > 1 && !ptr_access_chain_allowed_storage(storage) {
+            return Ok(false);
+        }
         let access_op = if ptr_access_chain_allowed_storage(storage) {
             Op::PtrAccessChain
         } else {

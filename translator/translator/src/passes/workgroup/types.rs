@@ -107,12 +107,13 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
         }
     }
 
+    let cloned_targets = cloned.values().copied().collect::<HashSet<_>>();
     let insert_at = ctx
         .module
         .types_global_values
         .iter()
         .position(|inst| {
-            inst.class.opcode == Op::TypePointer
+            let is_unlaid_ptr = inst.class.opcode == Op::TypePointer
                 && matches!(
                     inst.operands.first(),
                     Some(Operand::StorageClass(
@@ -122,7 +123,22 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
                 && matches!(
                     inst.operands.get(1),
                     Some(Operand::IdRef(pointee)) if cloned.contains_key(pointee)
-                )
+                );
+            let is_unlaid_composite_or_fn = (matches!(
+                inst.class.opcode,
+                Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray
+            ) && inst
+                .result_id
+                .is_some_and(|id| !laid_out_types.contains(&id) && !cloned_targets.contains(&id)))
+                || inst.class.opcode == Op::TypeFunction;
+            let uses_cloned_operand = is_unlaid_composite_or_fn
+                && inst.operands.iter().any(|op| {
+                    matches!(op, Operand::IdRef(id) if cloned.contains_key(id))
+                });
+            let uses_cloned_result = inst
+                .result_type
+                .is_some_and(|result_type| cloned.contains_key(&result_type));
+            is_unlaid_ptr || uses_cloned_operand || uses_cloned_result
         })
         .unwrap_or(ctx.module.types_global_values.len());
     ctx.module
@@ -137,6 +153,22 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
         &mut cache_updates,
     );
     repoint_unlaid_pointer_types(&mut ctx.new_globals, &cloned, defs, &mut cache_updates);
+    repoint_unlaid_composite_and_function_types(
+        &mut ctx.module.types_global_values,
+        &laid_out_types,
+        &cloned,
+        &cloned_targets,
+        defs,
+        &mut cache_updates,
+    );
+    repoint_unlaid_composite_and_function_types(
+        &mut ctx.new_globals,
+        &laid_out_types,
+        &cloned,
+        &cloned_targets,
+        defs,
+        &mut cache_updates,
+    );
     for instruction in ctx
         .module
         .all_inst_iter_mut()
@@ -149,13 +181,12 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
             instruction.result_type = Some(replacement);
         }
     }
-    for (id, old_operands, new_operands) in cache_updates {
-        let old_key = (Op::TypePointer, None, old_operands);
+    for (op, id, old_operands, new_operands) in cache_updates {
+        let old_key = (op, None, old_operands);
         if ctx.struct_cache.get(&old_key) == Some(&id) {
             ctx.struct_cache.remove(&old_key);
         }
-        ctx.struct_cache
-            .insert((Op::TypePointer, None, new_operands), id);
+        ctx.struct_cache.insert((op, None, new_operands), id);
     }
 }
 
@@ -374,7 +405,7 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
     instructions: &mut [Instruction],
     cloned: &HashMap<Word, Word>,
     defs: &mut HashMap<Word, Instruction>,
-    cache_updates: &mut Vec<(Word, Vec<Operand>, Vec<Operand>)>,
+    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
 ) {
     for inst in instructions {
         if inst.class.opcode != Op::TypePointer {
@@ -400,7 +431,48 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
         let Some(id) = inst.result_id else { continue };
         let old_operands = inst.operands.clone();
         inst.operands[1] = Operand::IdRef(new_pointee);
-        cache_updates.push((id, old_operands, inst.operands.clone()));
+        cache_updates.push((Op::TypePointer, id, old_operands, inst.operands.clone()));
+        defs.insert(id, inst.clone());
+    }
+}
+
+fn repoint_unlaid_composite_and_function_types(
+    instructions: &mut [Instruction],
+    laid_out_types: &HashSet<Word>,
+    cloned: &HashMap<Word, Word>,
+    cloned_targets: &HashSet<Word>,
+    defs: &mut HashMap<Word, Instruction>,
+    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
+) {
+    for inst in instructions {
+        let Some(id) = inst.result_id else { continue };
+        let eligible = match inst.class.opcode {
+            Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray => {
+                !laid_out_types.contains(&id) && !cloned_targets.contains(&id)
+            }
+            Op::TypeFunction => true,
+            _ => false,
+        };
+        if !eligible {
+            continue;
+        }
+        let old_operands = inst.operands.clone();
+        let mut changed = false;
+        for (idx, operand) in inst.operands.iter_mut().enumerate() {
+            if matches!(inst.class.opcode, Op::TypeArray) && idx != 0 {
+                continue;
+            }
+            if let Operand::IdRef(ref mut ty) = operand {
+                if let Some(&new_ty) = cloned.get(ty) {
+                    *ty = new_ty;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+        cache_updates.push((inst.class.opcode, id, old_operands, inst.operands.clone()));
         defs.insert(id, inst.clone());
     }
 }
