@@ -227,7 +227,8 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
-  NVMTLTexture *_resolve; uint32_t _passSamples;
+  NVMTLTexture *_resolve[NVMTL_NCOL]; uint32_t _passSamples, _lateResolveMask; BOOL _lateDepthResolve;
+  NSMutableSet<NVMTLTexture *> *_pendingSamples;
   int _cull; uint32_t _passFmt; int _passDepth;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
   NSMutableDictionary *_vertexSamplers, *_fragmentSamplers;

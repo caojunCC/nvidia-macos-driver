@@ -249,6 +249,7 @@ BOOL nvmtl_sass_resolve_block(NVMTLComputeCommandEncoder *encoder,
              *    module's folded static_init, not from how many buffers are bound, so an unfilled
              *    slot may still be read: zero cannot be read, 256 bytes of zeroes can. */
             const uint64_t dummy = nvmtl_vk_dummy_address();
+            if (!dummy) return NVMTL_SASS_NO(error, 1, @"Direct SASS: missing fallback buffer address");
             for (uint32_t k = 0; k < NVMTL_SASS_TABLE_SLOTS; k++) slots[k] = dummy;
             uint32_t first = metal, filled = 0;
             for (uint32_t k = 0; k < NVMTL_SASS_TABLE_SLOTS && filled < NVMTL_SASS_TABLE_SLOTS; k++) {
@@ -270,7 +271,7 @@ BOOL nvmtl_sass_resolve_block(NVMTLComputeCommandEncoder *encoder,
             {
                 NSArray *own = nvmtl_bufat(encoder, metal);
                 NVMTLBuffer *src = own.count ? own[0] : nil;
-                const uint64_t *words = src && src->_b.map ? (const uint64_t *)src->_b.map : NULL;
+                const uint64_t *words = src && src->_b.map && src->_b.size >= 4 * sizeof(uint64_t) ? (const uint64_t *)src->_b.map : NULL;
                 static _Atomic int peeked;
                 if (!atomic_exchange(&peeked, 1))
                     nvlog("DIRECT_SASS_ARRAYREF_SOURCE index=%u bound=%d size=%zu mapped=%d"
@@ -307,6 +308,7 @@ BOOL nvmtl_sass_resolve_block(NVMTLComputeCommandEncoder *encoder,
                     [line appendFormat:@" | PARAMS%u", idx];
                     if (!pb) { [line appendString:@" unbound"]; continue; }
                     if (!pb->_b.map) { [line appendFormat:@" private(%zu)", pb->_b.size]; continue; }
+                    if (poff >= pb->_b.size) continue;
                     const uint32_t *w = (const uint32_t *)((const uint8_t *)pb->_b.map + poff);
                     /* FORTY words, not twenty: the kernel's strides live at +112 and +120, and a
                      *   dump that stopped at byte 76 could not show them. The binding's own size

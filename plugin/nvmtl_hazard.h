@@ -642,10 +642,14 @@ static void nvmtl_hz_pass_exit(nvk_cmdbuf *c)
     if (!s->nodep) hz_reset(s);   // the render pass's end dependency ordered everything in it
     s->nodep = 0;
 }
+static VkImageLayout nvmtl_hz_colour_layout(uint32_t ncol)
+{
+    return nvmtl_fbfetch_on() && ncol ? VK_IMAGE_LAYOUT_GENERAL : nvmtl_image_access_layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
 static void nvmtl_hz_begin_rendering(nvk_cmdbuf *c, const nvk_pass *ps, const nvk_pipeline *p, uint32_t ncol, const uint32_t *cf)
 {
     VkRenderingAttachmentInfo col[NVMTL_NCOL]; memset(col, 0, sizeof col);
-    const VkImageLayout cl = nvmtl_fbfetch_on() && ncol ? VK_IMAGE_LAYOUT_GENERAL : nvmtl_image_access_layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkImageLayout cl = nvmtl_hz_colour_layout(ncol);
     for (uint32_t i = 0; i < ncol; i++) {
         col[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         if (!cf[i]) continue;   // no view: the slot is unused, as VK_ATTACHMENT_UNUSED was in the render pass

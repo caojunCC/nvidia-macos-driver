@@ -56,9 +56,16 @@ static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, unsigned seed) { gp
 static unsigned nvmtl_vram_tag_bump(IOSurfaceRef s, NSUInteger p, unsigned seed) { return 1; }
 // the kernel's VRAM mark: dirtyAnswer for the blocking one (1 = refused, the copy path), tryAnswer for the try that never
 // waits for the accelerator lock (1 = the lock was taken, -1 = refused); each call counted
-static int dirtyAnswer=1, tryAnswer=-1; static unsigned blockingDirties, tries;
+static int dirtyAnswer=1;
+static atomic_int tryAnswer=-1;
+static atomic_uint blockingDirties, tries, callerTries;
 static int nvmtl_vk_surface_dirty(unsigned s, unsigned p) { blockingDirties++; return dirtyAnswer; }
-static int nvmtl_vk_surface_dirty_try(unsigned s, unsigned p) { tries++; return tryAnswer; }
+static int nvmtl_vk_surface_dirty_try(unsigned s, unsigned p) {
+    if ([NSThread isMainThread]) callerTries++;
+    int answer = tryAnswer;
+    tries++;
+    return answer;
+}
 static int nvmtl_noseed(void) { return 0; }
 // own-write tracking across planes (nvmtl_plane_seed.h) is off unless NVMTL_PLANE_SEED=1; its surface-property and page-key
 // calls are stubs here, so every arm below runs the default path
@@ -138,10 +145,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     // waited for the lock could land after a newer CPU write), until one takes; a page-off that slipped in between the
     // commit's marks must not leave its copy current
     tryAnswer=1;
-    assert([w nvmtlSurfaceOutDirtied:YES] && tries==3);
+    // The first asynchronous retry can run before the caller returns.
+    assert([w nvmtlSurfaceOutDirtied:YES] && callerTries==3);
     for (int i=0; i<200 && tries<6; i++) [NSThread sleepForTimeInterval:0.002];
     assert(tries>=6 && !blockingDirties);
-    tryAnswer=0; const unsigned settledTries=tries;
+    const unsigned settledTries=tries; tryAnswer=0;
     for (int i=0; i<200 && tries==settledTries; i++) [NSThread sleepForTimeInterval:0.002];
     [NSThread sleepForTimeInterval:0.02];
     const unsigned after=tries; [NSThread sleepForTimeInterval:0.02];

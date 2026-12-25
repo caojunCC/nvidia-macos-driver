@@ -37,7 +37,7 @@ enum { NVMTL_NCOL = 8, NVMTL_LOAD_DEPTH = 2, NVMTL_LOAD_STENCIL = 4, NVMTL_BARS_
 #define NVMTL_LOAD_COLOUR(i) ((i) ? 4u << (i) : 1u)
 typedef struct { int unused; } nvk_image;
 typedef struct { int in_rp; } nvk_cmdbuf;
-typedef struct { uint32_t load; nvk_image *col[NVMTL_NCOL], *ds; } nvk_pass;
+typedef struct { uint32_t load, load_dontcare; nvk_image *col[NVMTL_NCOL], *res[NVMTL_NCOL], *ds, *dres; } nvk_pass;
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth; } nvk_rtsig;
 typedef struct { int has_stencil; } nvk_pipeline;
 static char events[64];   // E end, B barrier outside a pass, b barrier inside one, P begin
@@ -75,9 +75,14 @@ static void on(Encoder *e, id t) { id<MTLResource> __unsafe_unretained r[1] = { 
 int main(void) { @autoreleasepool {
     colour0 = [NVMTLTexture new]; colour1 = [NVMTLTexture new]; stencil = [NVMTLTexture new]; other = [NVMTLTexture new];
     const uint32_t all = NVMTL_LOAD_COLOUR(0) | NVMTL_LOAD_COLOUR(1) | NVMTL_LOAD_DEPTH | NVMTL_LOAD_STENCIL;
-    Encoder *e = pass(); SCOPE(e, MTLBarrierScopeRenderTargets);
+    Encoder *e = pass(); e->_pass.load_dontcare = all; SCOPE(e, MTLBarrierScopeRenderTargets);
     arm("a render-target barrier ends the pass, barriers and resumes it", !strcmp(events, "EBP"));
     arm("the resumed pass loads every attachment instead of clearing it again", e->_begun && (e->_pass.load & all) == all);
+    arm("a restart consumes DontCare for every preserved attachment", !e->_pass.load_dontcare);
+    e = pass(); e->_pass.res[1] = [other nvi]; on(e, other);
+    arm("a colour resolve barrier restarts rendering", !strcmp(events, "EBP"));
+    e = pass(); e->_pass.dres = [other nvi]; on(e, other);
+    arm("a depth resolve barrier restarts rendering", !strcmp(events, "EBP"));
     e = pass(); e->_visActive = YES; SCOPE(e, MTLBarrierScopeRenderTargets);
     arm("an open occlusion query is closed and opens again with the pass", !strcmp(events, "EBP") && !e->_visActive && e->_visPending);
     e = pass(); [e textureBarrier];

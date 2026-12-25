@@ -32,7 +32,8 @@ hooks = [
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_buffer\(", 7),    # vertex, fragment, bytes; compute nil, buffer, bytes x2
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_texture\(", 3),   # vertex, fragment, compute
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_storage\(", 3), ("NVMTLObjects.m", r"\bnvmtl_hz_bind_texel\(", 3),
-    ("NVMTLObjects.m", r"\bnvmtl_hz_use\(_cb", 6),        # render x4, compute x2
+    ("NVMTLObjects.m", r"\bnvmtl_hz_use\(_cb", 5),        # render x4, compute scalar
+    ("NVMTLObjects.m", r"\[self useResource:r\[i\] usage:u\]", 1),  # compute range delegates to scalar
     ("NVMTLObjects.m", r"NVMTL_HZ_BLIT\(", 9),             # every blit command
     ("NVMTLObjects.m", r"\[self nvmtlHzForceFull\]", 5),  # fetch pipeline, patch, ICB, two indirect draws
     ("NVMTLObjects.m", r"\bnvmtlHzRestart:", 4),

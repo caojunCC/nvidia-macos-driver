@@ -37,7 +37,7 @@ static size_t IOSurfaceGetHeightOfPlane(surf_t *s, uint32_t p) { return s->h[p];
 static size_t IOSurfaceGetWidthOfPlane(surf_t *s, uint32_t p) { return s->w[p]; }
 static size_t IOSurfaceGetBytesPerElementOfPlane(surf_t *s, uint32_t p) { return s->bpe[p]; }
 #define nvlog(...) ((void)0)
-struct { uint32_t w, h, bpp; } _i;
+struct { uint32_t w, h, bpp, bw, bh; } _i;
 static surf_t *_surf; static unsigned long _plane;
 static int copyable(void) {''' + body + r'''}
 static char mem[64 << 20];
@@ -52,6 +52,9 @@ int main(void) {
     printf("%d\n", run(1920 * 1080 * 3 / 2, 1920, 540, 960, 2, 1920 * 1080, 1, 960, 540, 2));      /* 420 CbCr plane, exact */
     printf("%d\n", run(1920 * 4 * 1080 - 4096, 1920 * 4, 1080, 1920, 4, 0, 0, 1920, 1080, 4));     /* rows run 4 KB past the end */
     printf("%d\n", run(1920 * 1080 + 1920 * 270, 1920, 540, 960, 2, 1920 * 1080, 1, 960, 540, 2)); /* chroma plane half missing */
+    printf("%d\n", run(64, 16, 4, 4, 4, 0, 0, 4, 4, 0));
+    _i.bw = _i.bh = 4;
+    printf("%d\n", run(64, 16, 4, 4, 4, 0, 0, 4, 4, 4));
     return 0;
 }
 '''
@@ -65,8 +68,10 @@ with tempfile.TemporaryDirectory() as d:
         sys.exit('could not compile nvmtlSurfaceCopyable - check is UNKNOWN, not clean')
     got = [int(x) for x in subprocess.check_output([str(exe)], text=True).split()]
 names = ['a 1080p BGRA surface is copied', 'a 4:2:0 chroma plane that fits is copied',
-         'rows that run 4 KB past the allocation are refused', 'a chroma plane with half its rows missing is refused']
-want = [1, 1, 0, 0]
+         'rows that run 4 KB past the allocation are refused', 'a chroma plane with half its rows missing is refused',
+         'zero bytes per pixel is refused', 'block compression is refused']
+want = [1, 1, 0, 0, 0, 0]
+assert len(got) == len(want)
 fails = 0
 for n, g, w in zip(names, got, want):
     ok = g == w
