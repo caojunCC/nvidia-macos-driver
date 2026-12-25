@@ -254,11 +254,16 @@ fn translate_with_pointer_retry(
             dump_retry_ll(retry);
             let how = if inlined.is_some() { "with helpers inlined and object fields forwarded" }
                       else { "with argument-buffer samplers from the sampler heap" };
-            // The call-crossing failures hold no argument-buffer sampler; in the sampler-heap mode their inlined
-            // uniform-buffer read came out as a null constant (#419), so the ordinary translation goes first for them.
-            let call_crossing = e.contains("owned OpFunctionCall argument type disagrees")
-                || e.contains("owned IAdd operands do not match") || e.contains("references undefined id");
-            if call_crossing {
+            // Call-crossing and local-object pointer-placeholder failures (including ANGLE's TextureEnvs
+            // arrays) typically hold direct [[sampler]] arguments rather than argument-buffer samplers;
+            // in the sampler-heap / raw-buffers-first mode their inlined uniform-buffer reads can come
+            // out as null constants (#419), so try the ordinary translation first and fall back to
+            // argument-buffer samplers only if that refuses.
+            let ordinary_first = e.contains("owned OpFunctionCall argument type disagrees")
+                || e.contains("owned IAdd operands do not match")
+                || e.contains("references undefined id")
+                || e.contains("pointer placeholder");
+            if ordinary_first {
                 if let Some(text) = inlined.as_deref() {
                     if let Ok(v) = translate(text) { return Ok(v); }
                 }
