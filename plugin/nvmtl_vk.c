@@ -8110,14 +8110,41 @@ void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h
        every run. The !(>=) form also sends NaN to Metal's defaults, 0 and 1. */
     if (!(zn >= 0.0f)) zn = 0.0f; else if (zn > 1.0f) zn = 1.0f;
     if (!(zf >= 0.0f)) zf = isnan(zf) ? 1.0f : 0.0f; else if (zf > 1.0f) zf = 1.0f;
-    // Preserve legal negative origins and reversed depth ranges. Bound both
-    // endpoints before converting Metal's top-left viewport to Vulkan.
+    // Preserve legal negative origins, reversed depth ranges, and negative
+    // Metal viewport heights (AppleMetalOpenGLRenderer passes originY=H,
+    // height=-H to flip OpenGL Y into Metal, which maps to Vulkan +H).
     const float lo = g_lim.viewportBoundsRange[0], hi = g_lim.viewportBoundsRange[1];
-    w = fminf(fmaxf(w, 1.0e-6f), g_lim.maxViewportDimensions[0]);
-    h = fminf(fmaxf(h, 1.0e-6f), g_lim.maxViewportDimensions[1]);
-    x = fminf(fmaxf(x, lo), hi - w);
-    y = fminf(fmaxf(y, lo), hi - h);
-    VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
+    const int have_bounds = isfinite(lo) && isfinite(hi) && lo < hi;
+    const float span = have_bounds ? (hi - lo) : 0.0f;
+    float max_w = (float)g_lim.maxViewportDimensions[0];
+    float max_h = (float)g_lim.maxViewportDimensions[1];
+    if (have_bounds) {
+        if (max_w > span) max_w = span;
+        if (max_h > span) max_h = span;
+    }
+    if (!isfinite(x)) x = 0.0f;
+    if (!isfinite(y)) y = 0.0f;
+    if (!isfinite(w)) w = 1.0e-6f;
+    if (!isfinite(h)) h = 0.0f;
+    w = fminf(fmaxf(w, 1.0e-6f), max_w);
+    if (have_bounds) x = fminf(fmaxf(x, lo), hi - w);
+    float vy, vh;
+    if (h < 0.0f) {
+        const float ah = fminf(-h, max_h);
+        vy = y - ah;
+        if (have_bounds) vy = fminf(fmaxf(vy, lo), hi - ah);
+        vh = ah;
+    } else if (h > 0.0f) {
+        const float ah = fminf(h, max_h);
+        float top = y;
+        if (have_bounds) top = fminf(fmaxf(top, lo), hi - ah);
+        vy = top + ah;
+        vh = -ah;
+    } else {
+        vy = have_bounds ? fminf(fmaxf(y, lo), hi) : y;
+        vh = 0.0f;
+    }
+    VkViewport vp = { x, vy, w, vh, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
 }
 static void nvmtl_vk_zero_dummies(void)
 {
