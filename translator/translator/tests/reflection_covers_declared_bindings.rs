@@ -115,7 +115,7 @@ fn a_sampler_less_texture_read_needs_no_sampler_descriptor() {
         SAMPLER_LESS_TEXTURE_READ,
         Stage::Kernel,
         &scratch("sampler_less_texture_read"),
-        TransformOptions::default(),
+        TransformOptions::default().with_direct_sampled_images(),
     )
     .expect("the read kernel translates");
 
@@ -314,7 +314,7 @@ fn a_runtime_descriptor_array_reports_the_capacity_the_module_declares() {
         RUNTIME_TEXTURE_ARRAY,
         Stage::Kernel,
         &scratch("runtime_texture_array"),
-        TransformOptions::default(),
+        TransformOptions::default().with_direct_sampled_images(),
     )
     .expect("the descriptor-array kernel translates");
 
@@ -377,7 +377,7 @@ fn a_fixed_descriptor_array_reports_its_declared_length_not_the_ceiling() {
             source,
             Stage::Kernel,
             &scratch(label),
-            TransformOptions::default(),
+            TransformOptions::default().with_direct_sampled_images(),
         )
         .unwrap_or_else(|error| panic!("{label} translates: {error}"));
 
@@ -569,7 +569,7 @@ fn constexpr_samplers_are_reported_on_the_bindings_the_module_gives_them() {
         ("default", DEFAULT_DESCRIPTOR_LAYOUT),
         ("shifted", shifted_layout()),
     ] {
-        let options = TransformOptions::default()
+        let options = TransformOptions::default().with_direct_sampled_images()
             .with_descriptor_layout(layout)
             .expect("layout");
         let (spirv, reflection) = translate_sanitized_native_reflected(
@@ -917,7 +917,7 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
         UNREAD_CONSTEXPR_SAMPLER,
         Stage::Fragment,
         &scratch("unread_constexpr_sampler"),
-        TransformOptions::default(),
+        TransformOptions::default().with_direct_sampled_images(),
     )
     .expect("the three-sampler fragment translates");
 

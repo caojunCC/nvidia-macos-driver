@@ -887,6 +887,7 @@ pub fn translate_native_no_retry_with_options(
 /// of them translate and validate.
 fn needs_helper_inline(error: &str) -> bool {
     (error.contains("ray query: the acceleration structure operand") && error.contains("has no definition"))
+        || error.contains("the texture operand is a pointer placeholder for a field of a local object")
         || error.contains("owned SampledImage image, sampler, and result types are inconsistent")
         || (error.contains("violates its access-chain contract") && error.contains("(TypeInt 64 0), which is not a pointer type"))
 }
@@ -1924,7 +1925,7 @@ mod helper_inline_retry_tests {
     use super::{needs_helper_inline, ray_query_inline_retry};
 
     #[test]
-    fn the_three_refusals_that_cannot_cross_a_call_retry() {
+    fn the_refusals_that_cannot_cross_a_call_retry() {
         assert!(needs_helper_inline("ray query: the acceleration structure operand %1 has no definition in the entry function"));
         assert!(needs_helper_inline("native emitter: owned SampledImage image, sampler, and result types are inconsistent"));
         assert!(needs_helper_inline(

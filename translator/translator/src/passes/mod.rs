@@ -112,6 +112,8 @@ pub struct TransformOptions {
     /// The plugin reserved heap slots 1..5 for typed dummies: a null resource id reads the dummy of the declared
     /// image dimensionality instead of slot 0 (reflect::BINDLESS_DUMMY_SLOT_*).
     pub typed_dummy_slots: bool,
+    /// Use individual sampled-image bindings for consumers without the driver's set-2 heap.
+    pub direct_sampled_images: bool,
     pub runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
     pub runtime_storage_image_states:
         [Option<RuntimeStorageImageState>; TEXTURE_ARGUMENT_COUNT_USIZE],
@@ -134,6 +136,7 @@ impl Default for TransformOptions {
             raster_sample_count: None,
             no_rasterization_rate_maps: false,
             typed_dummy_slots: false,
+            direct_sampled_images: false,
             vertex_amplification_count: 1,
             kernel_stage_in: KernelStageIn::default(),
             runtime_sampler_states: [None; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -145,6 +148,11 @@ impl Default for TransformOptions {
 }
 
 impl TransformOptions {
+    pub fn with_direct_sampled_images(mut self) -> Self {
+        self.direct_sampled_images = true;
+        self
+    }
+
     pub fn with_kernel_dispatch(
         mut self,
         dispatch: crate::reflect::KernelDispatch,
@@ -416,6 +424,7 @@ struct Ctx {
     raster_sample_count: Option<u32>,
     no_rasterization_rate_maps: bool,
     typed_dummy_slots: bool,
+    direct_sampled_images: bool,
     vertex_amplification_count: u32,
     kernel_stage_in: KernelStageIn,
     runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -511,6 +520,7 @@ impl Ctx {
             raster_sample_count: options.raster_sample_count,
             no_rasterization_rate_maps: options.no_rasterization_rate_maps,
             typed_dummy_slots: options.typed_dummy_slots,
+            direct_sampled_images: options.direct_sampled_images,
             vertex_amplification_count: options.vertex_amplification_count,
             kernel_stage_in: options.kernel_stage_in,
             runtime_sampler_states: options.runtime_sampler_states,

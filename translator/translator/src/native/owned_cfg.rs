@@ -8833,7 +8833,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_pointer_check_matches_vulkan_validation() {
+    fn owned_pointer_check_rejects_logical_null_accepted_by_spirv_tools() {
         let valid = module_with_blocks(vec![block(50, vec![inst(Op::Return, vec![])])]);
         let invalid = module_with_composite_instruction(Instruction::new(
             Op::ConstantNull,
@@ -8877,8 +8877,8 @@ mod tests {
         let validation = crate::tools::spirv_val_bytes(&bytes(&invalid), &tmp);
         let _ = std::fs::remove_dir(&tmp);
         assert!(
-            validation.is_err(),
-            "spirv-val must reject a Logical-addressing pointer null"
+            validation.is_ok(),
+            "SPIRV-Tools 0.13.3 accepts this Logical pointer null. The owned check above enforces the stricter contract: {validation:?}"
         );
     }
 
@@ -9208,7 +9208,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_derivative_execution_model_check_is_not_backed_by_vulkan_validation() {
+    fn owned_derivative_execution_model_check_matches_vulkan_validation() {
         let module = module_with_composite_instruction(Instruction::new(
             Op::Fwidth,
             Some(15),
@@ -9230,12 +9230,8 @@ mod tests {
         ));
         let validation = crate::tools::spirv_val_bytes(&bytes, &tmp);
         let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_ok(),
-            "spirv-val now rejects a derivative reachable from GLCompute, so the owned check has a \
-             second line of defence behind it; say so here rather than leaving this note stale: \
-             {validation:?}"
-        );
+        let error = validation.expect_err("GLCompute Fwidth requires a derivative group mode");
+        assert!(error.contains("DerivativeGroup") && error.contains("Fwidth"), "{error}");
     }
 
     #[test]

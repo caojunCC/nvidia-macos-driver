@@ -292,7 +292,7 @@ fn translate(source: &str, stage: Stage, label: &str) -> (Vec<u8>, ShaderReflect
         source,
         stage,
         &scratch(label),
-        TransformOptions::default(),
+        TransformOptions::default().with_direct_sampled_images(),
     )
     .unwrap_or_else(|error| panic!("{label} translates: {error}"))
 }

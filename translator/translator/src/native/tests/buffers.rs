@@ -196,34 +196,7 @@ attributes #0 = { nounwind }
 
 #[test]
 fn native_primary_device_pointer_load_store_deref_lowers_to_physical() {
-    let ll = r#"
-define void @k(ptr addrspace(1) %out, ptr addrspace(1) %in) {
-entry:
-  %p = load ptr addrspace(1), ptr addrspace(1) %in, align 8
-  %isnull = icmp eq ptr addrspace(1) %p, null
-  br i1 %isnull, label %done, label %write
-
-write:
-  store ptr addrspace(1) %p, ptr addrspace(1) %out, align 8
-  %wide = load i64, ptr addrspace(1) %out, align 8
-  %narrow = trunc i64 %wide to i32
-  %wide_gep = getelementptr inbounds i8, ptr addrspace(1) %p, i64 %wide
-  %mixed_gep = getelementptr inbounds i8, ptr addrspace(1) %wide_gep, i32 %narrow
-  %f = load float, ptr addrspace(1) %mixed_gep, align 4
-  store float %f, ptr addrspace(1) %out, align 4
-  br label %done
-
-done:
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"out"}
-!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"in"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_device_pointer.ll");
     let spv = emit_vulkan_spirv(ll).expect("primary emit");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(
@@ -904,32 +877,7 @@ entry:
 
 #[test]
 fn native_device_pointer_round_trips_through_direct_pointer_alloca() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-@next_buffer = internal addrspace(2) global i32 1
-
-define void @k(ptr %buffers) {
-entry:
-  %table = load ptr, ptr %buffers, align 8
-  %slot = getelementptr inbounds ptr addrspace(1), ptr %table, i64 0
-  %slot_alias = bitcast ptr %slot to ptr
-  %buffer = load ptr addrspace(1), ptr %slot_alias, align 8
-  %cursor = alloca ptr addrspace(1), align 8
-  store ptr addrspace(1) %buffer, ptr %cursor, align 8
-  %current = load ptr addrspace(1), ptr %cursor, align 8
-  %next = getelementptr inbounds i32, ptr addrspace(1) %current, i64 1
-  store ptr addrspace(1) %next, ptr %cursor, align 8
-  %destination = load ptr addrspace(1), ptr %cursor, align 8
-  store i32 7, ptr addrspace(1) %destination, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, ptr addrspace(2) @next_buffer, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<void>", !"air.arg_name", !"buffers"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_pointer_alloca.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_direct_pointer_alloca_{}",
         std::process::id()
@@ -2413,27 +2361,7 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
 #[test]
 fn native_raw_buffer_memcpy_preserves_byte_offsets() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-
-define void @main(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
-entry:
-  %src_head = load i32, ptr addrspace(1) %src, align 4
-  %src_off = getelementptr inbounds i8, ptr addrspace(1) %src, i64 136
-  %dst_off = getelementptr inbounds i8, ptr addrspace(1) %dst, i64 32
-  tail call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noundef align 4 dereferenceable(24) %dst_off, ptr addrspace(1) noundef align 8 dereferenceable(24) %src_off, i64 24, i1 false)
-  ret void
-}
-
-declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
-
-!air.kernel = !{!0}
-!0 = !{ptr @main, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_raw_buffer_copy.ll");
     let spv = emit_vulkan_spirv(ll).expect("native emit");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(!asm.contains("OpCopyMemory"), "{asm}");
@@ -2565,34 +2493,7 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
 
 #[test]
 fn native_typed_constant_memcpy_to_dynamic_raw_buffer_preserves_words() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-
-%struct.Params = type { [4 x float] }
-
-define void @main(ptr addrspace(1) %bytes, ptr addrspace(2) %params) {
-entry:
-  %base = load i32, ptr addrspace(1) %bytes, align 4
-  %base64 = zext i32 %base to i64
-  %dyn = getelementptr inbounds i8, ptr addrspace(1) %bytes, i64 %base64
-  %dst = getelementptr inbounds i8, ptr addrspace(1) %dyn, i64 32
-  %src = getelementptr inbounds %struct.Params, ptr addrspace(2) %params, i64 0, i32 0
-  %src_raw = bitcast ptr addrspace(2) %src to ptr addrspace(2)
-  tail call void @llvm.memcpy.p1.p2.i64(ptr addrspace(1) align 16 dereferenceable(16) %dst, ptr addrspace(2) align 16 dereferenceable(16) %src_raw, i64 16, i1 false)
-  ret void
-}
-
-declare void @llvm.memcpy.p1.p2.i64(ptr addrspace(1), ptr addrspace(2), i64, i1)
-
-!air.kernel = !{!0}
-!0 = !{ptr @main, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"bytes"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Params", !"air.arg_name", !"params"}
-!5 = !{!"air.struct_type_info", !6, i32 0, i32 4, i32 4, !"float", !"values"}
-!6 = !{}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_constant_copy.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_typed_to_raw_memcpy_{}",
         std::process::id()
@@ -2629,29 +2530,7 @@ declare void @llvm.memcpy.p1.p2.i64(ptr addrspace(1), ptr addrspace(2), i64, i1)
 
 #[test]
 fn native_metadata_struct_memcpy_to_private_alloca_uses_copy_memory() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-
-%Eyes = type { [4 x <2 x float>], [4 x <2 x float>], i32 }
-
-define void @main(ptr addrspace(2) %eyes) {
-entry:
-  %dst = alloca %Eyes, align 8
-  %dst_raw = bitcast ptr %dst to ptr
-  %src_raw = bitcast ptr addrspace(2) %eyes to ptr addrspace(2)
-  tail call void @llvm.memcpy.p0.p2.i64(ptr align 8 dereferenceable(72) %dst_raw, ptr addrspace(2) align 8 dereferenceable(72) %src_raw, i64 72, i1 false)
-  ret void
-}
-
-declare void @llvm.memcpy.p0.p2.i64(ptr, ptr addrspace(2), i64, i1)
-
-!air.kernel = !{!0}
-!0 = !{ptr @main, !1, !2}
-!1 = !{}
-!2 = !{!3}
-!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 72, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 72, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"simple_lens_model_eyes", !"air.arg_name", !"eyes"}
-!4 = !{i32 0, i32 8, i32 4, !"float2", !"leftEyes", i32 32, i32 8, i32 4, !"float2", !"rightEyes", i32 64, i32 4, i32 0, !"int", !"numValidEyes"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_private_copy.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_metadata_struct_memcpy_{}",
         std::process::id()
@@ -2790,32 +2669,7 @@ declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
 
 #[test]
 fn native_record_array_metadata_gep_remaps_padding_fields() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-
-%Constants = type <{ i32, i32, [8 x i8], <2 x i32>, i8, [3 x i8], i32 }>
-
-define void @main(ptr addrspace(2) %constants, ptr addrspace(1) %out, i32 %idx) {
-entry:
-  %tail = getelementptr inbounds %Constants, ptr addrspace(2) %constants, i64 0, i32 6
-  %tail_value = load i32, ptr addrspace(2) %tail, align 4
-  %idx64 = zext i32 %idx to i64
-  %record_head = getelementptr inbounds %Constants, ptr addrspace(2) %constants, i64 %idx64, i32 0
-  %head_value = load i32, ptr addrspace(2) %record_head, align 4
-  %sum = add i32 %tail_value, %head_value
-  store i32 %sum, ptr addrspace(1) %out, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @main, !1, !2}
-!1 = !{}
-!2 = !{!3, !5, !6}
-!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"constants_t", !"air.arg_name", !"constants"}
-!4 = !{i32 0, i32 4, i32 0, !"uint", !"head0", i32 4, i32 4, i32 0, !"uint", !"head1", i32 16, i32 8, i32 0, !"uint2", !"dims", i32 24, i32 1, i32 0, !"uchar", !"flag", i32 28, i32 4, i32 0, !"uint", !"tail"}
-!5 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}
-!6 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"idx"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_record_padding.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_record_array_metadata_gep_padding_{}",
         std::process::id()
@@ -3257,29 +3111,7 @@ entry:
 
 #[test]
 fn native_memcpy_from_void_buffer_to_typed_struct_copies_raw_words() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-%Draw = type { i32, i32, i32, i32, i32 }
-
-define void @main(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
-entry:
-  %src_head_ptr = bitcast ptr addrspace(1) %src to ptr addrspace(1)
-  %src_head = load i32, ptr addrspace(1) %src_head_ptr, align 4
-  %dst_tail = getelementptr inbounds %Draw, ptr addrspace(1) %dst, i64 0, i32 4
-  %dst_raw = bitcast ptr addrspace(1) %dst to ptr addrspace(1)
-  tail call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %dst_raw, ptr addrspace(1) %src, i64 20, i1 false)
-  ret void
-}
-
-declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
-
-!air.kernel = !{!0}
-!0 = !{ptr @main, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"void", !"air.arg_name", !"src"}
-!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 20, !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"MTLDrawIndexedPrimitivesIndirectArguments", !"air.arg_name", !"dst"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_typed_copy.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_raw_to_typed_memcpy_{}",
         std::process::id()
@@ -3590,28 +3422,7 @@ entry:
 
 #[test]
 fn native_raw_unaligned_float_load_reassembles_bytes() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-
-define void @LoadPacked(i32 %idx, ptr addrspace(1) %bytes, ptr addrspace(1) %out) {
-entry:
-  %idx64 = zext i32 %idx to i64
-  %slot = getelementptr inbounds i8, ptr addrspace(1) %bytes, i64 %idx64
-  %word = bitcast ptr addrspace(1) %slot to ptr addrspace(1)
-  %v = load float, ptr addrspace(1) %word, align 1
-  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx64
-  store float %v, ptr addrspace(1) %dst, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @LoadPacked, !1, !2}
-!1 = !{}
-!2 = !{!3, !4, !5}
-!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"idx"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"bytes"}
-!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_unaligned_float.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_raw_unaligned_float_load_{}",
         std::process::id()
@@ -3756,26 +3567,7 @@ entry:
 
 #[test]
 fn native_vector_stride_from_scalar_lane_scales_and_splits_store() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-define void @k(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
-entry:
-  %srcp = getelementptr inbounds <4 x i16>, ptr addrspace(1) %src, i64 3
-  %value = load <4 x i16>, ptr addrspace(1) %srcp, align 8
-  %lane2 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %dst, i64 0, i64 2
-  %lane2_alias = bitcast ptr addrspace(1) %lane2 to ptr addrspace(1)
-  %record3_lane2 = getelementptr inbounds <4 x i16>, ptr addrspace(1) %lane2_alias, i64 3
-  store <4 x i16> %value, ptr addrspace(1) %record3_lane2, align 8
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ushort4", !"air.arg_name", !"src"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ushort4", !"air.arg_name", !"dst"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_vector_stride.ll");
     let spv = crate::translate_native_no_retry(ll, Stage::Kernel).expect("primary translate");
     let module = load_bytes(&spv).expect("load native spv");
     let asm = disassemble(&spv).expect("disassemble");
@@ -3807,30 +3599,7 @@ entry:
 
 #[test]
 fn native_kernel_raw_uint_struct_metadata_reconstructs_typed_layout() {
-    let ll = r#"
-target triple = "spirv-unknown-vulkan1.2"
-%"struct.metal::matrix" = type { [3 x <3 x float>] }
-%struct.Params = type { <3 x float>, %"struct.metal::matrix" }
-
-define void @k(ptr addrspace(1) %out, ptr addrspace(2) %params) {
-entry:
-  %basep = getelementptr inbounds %struct.Params, ptr addrspace(2) %params, i64 0, i32 0
-  %base = load <3 x float>, ptr addrspace(2) %basep, align 16
-  %rowp = getelementptr inbounds %struct.Params, ptr addrspace(2) %params, i64 0, i32 1, i32 0, i64 2
-  %row = load <3 x float>, ptr addrspace(2) %rowp, align 16
-  %sum = fadd <3 x float> %base, %row
-  store <3 x float> %sum, ptr addrspace(1) %out, align 16
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @k, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float3", !"air.arg_name", !"out"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 80, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Params", !"air.arg_name", !"params"}
-!5 = !{i32 0, i32 16, i32 0, !"float3", !"base", i32 16, i32 48, i32 0, !"float3x3", !"matrix", i32 64, i32 1, i32 0, !"bool", !"enabled", i32 65, i32 1, i32 0, !"bool", !"mode", i32 66, i32 2, i32 0, !"ushort", !"count", i32 68, i32 1, i32 0, !"bool", !"flag"}
-"#;
+    let ll = include_str!("../../../validation/fixtures/public/kernel_raw_struct.ll");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_raw_uint_struct_metadata_{}",
         std::process::id()
