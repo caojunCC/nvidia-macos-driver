@@ -52,6 +52,11 @@ pub const REGISTRY: &[EnvVar] = &[
         effect: "trace raw-byte GEP indexing",
     },
     EnvVar {
+        name: "METAL2VULKAN_VERIFY_PASSES",
+        default: "off",
+        effect: "set to 1 to check SPIR-V contracts after each translator pass",
+    },
+    EnvVar {
         name: "METAL2VULKAN_PASS_CONTRACT",
         default: "off",
         effect: "after every lowering phase, report whether the module satisfies the owned \
@@ -271,6 +276,11 @@ pub fn tool_path_override(cmd: &str) -> Option<OsString> {
 pub fn dbg_rawbyte() -> bool {
     present("METAL2VULKAN_DBG_RAWBYTE")
 }
+pub fn verify_passes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("METAL2VULKAN_VERIFY_PASSES").as_deref() == Ok("1"))
+}
+
 pub fn pass_contract() -> bool {
     present("METAL2VULKAN_PASS_CONTRACT")
 }

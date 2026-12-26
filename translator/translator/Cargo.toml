@@ -51,3 +51,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [profile.release]
 incremental = true
+
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 1

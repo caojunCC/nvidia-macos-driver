@@ -1191,6 +1191,7 @@ fn finish_module(
         eprintln!("[retry-debug] finish: passes start");
     }
     let passes::Transformed {
+        contract_origin,
         module: mut out,
         mut sidecar,
         placeholder_descriptor_bindings,
@@ -1257,12 +1258,24 @@ fn finish_module(
     let _ = b78_tcg::state_readonly_psb(&mut out, kern, options.descriptor_layout);
     native::decay_short_access_chains_module(&mut out);
     native::retype_punned_access_chains_module(&mut out);
+    // The owned failure kind selects the raw-buffer / CFG retry. Preserve it
+    // even when the pass verifier can provide a more precise diagnostic.
+    let contracts = if env_vars::verify_passes() {
+        passes::verify_module_contracts(&out, contract_origin.unwrap_or("finish_module"))
+    } else {
+        Ok(())
+    };
     if let Some(failure) = native::owned_module_failure(&out) {
         if let Some(path) = env_vars::retry_dump() {
             let _ = std::fs::write(path, assemble_finished_module(&out));
         }
-        return Err(failure.into());
+        let mut failure = FinishFailure::from(failure);
+        if let Err(error) = contracts {
+            failure.error = format!("{error}; {}", failure.error);
+        }
+        return Err(failure);
     }
+    contracts?;
     passes::validate_descriptor_bindings_with_ray_table(
         &out,
         options.descriptor_layout,

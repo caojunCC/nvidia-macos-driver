@@ -21,3 +21,7 @@ rspirv = "0.13"
 
 [dev-dependencies]
 spirv-tools = "0.13.3"
+
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 1

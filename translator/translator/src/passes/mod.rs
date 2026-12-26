@@ -1595,6 +1595,8 @@ mod stage_input;
 mod stage_output;
 mod type_singletons;
 mod value_queries;
+mod verify;
+pub(crate) use verify::verify_module_contracts;
 mod widen_shl;
 mod workgroup;
 
@@ -2482,15 +2484,18 @@ pub(crate) fn transform_with_options(
         entry_name,
         options,
     )
-    .map(
+    .and_then(
         |Transformed {
-             module, sidecar, ..
+             module, sidecar, contract_origin, ..
          }| {
             let mut sidecar = sidecar;
             sidecar.buffer_root_source_types.clear();
             let mut ctx = Ctx::with_options_and_sidecar(module, sidecar, stage, options);
             module_cleanup::gc_dead_globals(&mut ctx);
-            ctx.module
+            if let Some(pass) = contract_origin {
+                verify_module_contracts(&ctx.module, pass)?;
+            }
+            Ok(ctx.module)
         },
     )
 }
@@ -2828,6 +2833,7 @@ fn report_phase_contract(ctx: &Ctx, phase: &str) {
 }
 
 pub(crate) struct Transformed {
+    pub(crate) contract_origin: Option<&'static str>,
     pub(crate) module: Module,
     pub(crate) sidecar: crate::emit_sidecar::EmitSidecar,
     pub(crate) placeholder_descriptor_bindings: Vec<u32>,
@@ -2887,6 +2893,22 @@ pub(crate) fn transform_with_options_and_sidecar(
         Stage::Kernel => kern.map(|m| m.unsurfaced_embedded_resources.clone()),
     }
     .unwrap_or_default();
+    // Specialize the disabled pipeline so it has no per-pass branches.
+    if crate::env_vars::verify_passes() {
+        run_passes::<true>(ctx, stage, frag, vert, kern, entry_name)
+    } else {
+        run_passes::<false>(ctx, stage, frag, vert, kern, entry_name)
+    }
+}
+
+fn run_passes<const VERIFY: bool>(
+    mut ctx: Ctx,
+    stage: Stage,
+    frag: Option<&FragMeta>,
+    vert: Option<&VertMeta>,
+    kern: Option<&KernMeta>,
+    entry_name: Option<&str>,
+) -> Result<Transformed, String> {
     let retry_debug = crate::env_vars::retry_debug();
     let pass_contract = crate::env_vars::pass_contract();
     let phase_dump = crate::env_vars::phase_dump();
@@ -2907,37 +2929,67 @@ pub(crate) fn transform_with_options_and_sidecar(
     }
     let mut entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "no entry function with a body found".to_string())?;
+    let mut verifier = VERIFY.then(verify::Tracker::default);
+    macro_rules! observe {
+        ($name:literal) => {
+            if let Some(tracker) = &mut verifier {
+                tracker.observe(&ctx, $name);
+            }
+        };
+    }
+    observe!("native emission");
     debug_phase!("cleanup start");
     compose_chained_access_chains(&mut ctx, entry_idx);
+    observe!("compose_chained_access_chains");
     prune_unreferenced_functions(&mut ctx, entry_idx);
+    observe!("prune_unreferenced_functions");
     entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "entry vanished after helper cleanup".to_string())?;
     recover_inlined_local_pointer_fields(&mut ctx, entry_idx);
+    observe!("recover_inlined_local_pointer_fields");
     compose_derived_access_chains(&mut ctx, entry_idx);
+    observe!("compose_derived_access_chains");
     neutralize_null_access_chains(&mut ctx, entry_idx);
+    observe!("neutralize_null_access_chains");
 
     debug_phase!("interface start");
-    let input_defs = build_stage_input(&mut ctx, entry_idx, &stage, frag, vert, kern)?;
+    let input_defs = build_stage_input(
+        &mut ctx, entry_idx, &stage, frag, vert, kern, verifier.as_mut(),
+    )?;
+    observe!("build_stage_input");
     ctx.validate_runtime_storage_image_bindings()?;
     materialize_inlined_local_pointer_field_stores(&mut ctx, entry_idx);
+    observe!("materialize_inlined_local_pointer_field_stores");
     rewrite_return(&mut ctx, entry_idx, &stage, frag, vert, &input_defs)?;
+    observe!("rewrite_return");
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
+    observe!("resources::materialize_texture_array_loads");
     resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
+    observe!("resources::materialize_sampler_array_loads");
     hoist_function_variables(&mut ctx, entry_idx);
+    observe!("hoist_function_variables");
     recover_inlined_local_pointer_fields(&mut ctx, entry_idx);
+    observe!("recover_inlined_local_pointer_fields");
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
+    observe!("resources::materialize_texture_array_loads");
     resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
+    observe!("resources::materialize_sampler_array_loads");
     neutralize_private_placeholder_access_chains(&mut ctx, entry_idx)?;
+    observe!("neutralize_private_placeholder_access_chains");
     resource_phi_fold::fold_constant_resource_phis(&mut ctx, entry_idx);
+    observe!("resource_phi_fold::fold_constant_resource_phis");
     propagate_sampler_state_aliases(&mut ctx, entry_idx);
+    observe!("propagate_sampler_state_aliases");
 
     lower_ray_queries(&mut ctx, entry_idx)?;
+    observe!("lower_ray_queries");
 
     debug_phase!("air lowering start");
     ctx.phase_value_types = Some(function_value_types(&ctx, entry_idx));
     let air_lowering = lower_air_calls(&mut ctx, entry_idx);
     ctx.phase_value_types = None;
     air_lowering?;
+    observe!("lower_air_calls");
     aliased_imageblock::lower_aliased_imageblock(
         &mut ctx,
         entry_idx,
@@ -2951,12 +3003,18 @@ pub(crate) fn transform_with_options_and_sidecar(
             .cloned()
             .unwrap_or_default(),
     )?;
+    observe!("aliased_imageblock::lower_aliased_imageblock");
     resources::collapse_late_pointer_and_opaque_wrappers(&mut ctx, entry_idx)?;
+    observe!("resources::collapse_late_pointer_and_opaque_wrappers");
     recover_unique_local_pointer_field_loads(&mut ctx, entry_idx);
+    observe!("recover_unique_local_pointer_field_loads");
     recover_inlined_local_dynamic_pointer_fields(&mut ctx, entry_idx)?;
+    observe!("recover_inlined_local_dynamic_pointer_fields");
     lower_private_memory_atomics(&mut ctx, entry_idx);
+    observe!("lower_private_memory_atomics");
 
     guard_integer_division_by_zero(&mut ctx, entry_idx);
+    observe!("guard_integer_division_by_zero");
 
     debug_phase!("memory lowering start");
     ctx.phase_type_positions = Some(
@@ -2978,105 +3036,153 @@ pub(crate) fn transform_with_options_and_sidecar(
     for function_idx in 0..ctx.module.functions.len() {
         narrow_access_chain_indices(&mut ctx, function_idx);
     }
+    observe!("narrow_access_chain_indices");
     for function_idx in 0..ctx.module.functions.len() {
         expose_nullable_memory_bases(&mut ctx, function_idx);
     }
+    observe!("expose_nullable_memory_bases");
     compose_derived_access_chains(&mut ctx, entry_idx);
+    observe!("compose_derived_access_chains");
     rewrite_scalar_pointer_arithmetic_access_chains(&mut ctx, entry_idx);
+    observe!("rewrite_scalar_pointer_arithmetic_access_chains");
     for function_idx in 0..ctx.module.functions.len() {
         drop_overindexed_zero_tail(&mut ctx, function_idx);
     }
+    observe!("drop_overindexed_zero_tail");
     for function_idx in 0..ctx.module.functions.len() {
         lower_private_low_byte_word_load(&mut ctx, function_idx);
     }
+    observe!("lower_private_low_byte_word_load");
     reroot_demoted_array_element_overindex(&mut ctx, entry_idx);
+    observe!("reroot_demoted_array_element_overindex");
     remap_word_index_to_struct_member(&mut ctx, entry_idx);
+    observe!("remap_word_index_to_struct_member");
     remap_overflow_word_index_to_outer_member(&mut ctx, entry_idx);
+    observe!("remap_overflow_word_index_to_outer_member");
     for function_idx in 0..ctx.module.functions.len() {
         remap_dynamic_word_index_to_array_member(&mut ctx, function_idx);
     }
+    observe!("remap_dynamic_word_index_to_array_member");
     for function_idx in 0..ctx.module.functions.len() {
         remap_dynamic_word_index_to_array_struct_field(&mut ctx, function_idx);
     }
+    observe!("remap_dynamic_word_index_to_array_struct_field");
     drop_writeonly_dead_local_array_stores(&mut ctx, entry_idx);
+    observe!("drop_writeonly_dead_local_array_stores");
     lower_cross_member_subword_load(&mut ctx, entry_idx)?;
+    observe!("lower_cross_member_subword_load");
     lower_cross_member_subword_store(&mut ctx, entry_idx);
+    observe!("lower_cross_member_subword_store");
     lower_subword_scalar_store(&mut ctx, entry_idx);
+    observe!("lower_subword_scalar_store");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_strided_descent_access_chains(&mut ctx, function_idx);
     }
+    observe!("rewrite_strided_descent_access_chains");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_struct_index_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_struct_index_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_struct_index_subword_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_struct_index_subword_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_struct_index_wide_word_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_struct_index_wide_word_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_struct_index_vector_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_struct_index_vector_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_homogeneous_struct_index_load(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_homogeneous_struct_index_load");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_chained_element_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_chained_element_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_byte_buffer_chained_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_byte_buffer_chained_reinterpret");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_raw_byte_pointer_direct_loads(&mut ctx, function_idx);
     }
+    observe!("rewrite_raw_byte_pointer_direct_loads");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_raw_byte_pointer_wide_loads(&mut ctx, function_idx);
     }
+    observe!("rewrite_raw_byte_pointer_wide_loads");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_raw_byte_pointer_wide_stores(&mut ctx, function_idx);
     }
+    observe!("rewrite_raw_byte_pointer_wide_stores");
     for function_idx in 0..ctx.module.functions.len() {
         fold_block_view_element_offsets(&mut ctx, function_idx);
     }
+    observe!("fold_block_view_element_offsets");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_dynamic_struct_index_subword_reinterpret(&mut ctx, function_idx)?;
     }
+    observe!("rewrite_dynamic_struct_index_subword_reinterpret");
     decorate_ptr_access_chain_base_strides(&mut ctx);
+    observe!("decorate_ptr_access_chain_base_strides");
     rewrite_reinterpret_scalar_loads(&mut ctx, entry_idx);
+    observe!("rewrite_reinterpret_scalar_loads");
     rewrite_scalar_slot_array_overindex(&mut ctx, entry_idx)?;
+    observe!("rewrite_scalar_slot_array_overindex");
     remodel_workgroup_flatword_aggregate(&mut ctx, entry_idx);
+    observe!("remodel_workgroup_flatword_aggregate");
     remodel_workgroup_single_field_struct_array(&mut ctx, entry_idx);
+    observe!("remodel_workgroup_single_field_struct_array");
     remodel_workgroup_floatarray_atomic_as_uint(&mut ctx, entry_idx)?;
+    observe!("remodel_workgroup_floatarray_atomic_as_uint");
     lower_private_byte_aggregate_reinterpret(&mut ctx, entry_idx)?;
+    observe!("lower_private_byte_aggregate_reinterpret");
     retype_private_direct_memory_placeholders(&mut ctx);
+    observe!("retype_private_direct_memory_placeholders");
     retype_demoted_copymemory_placeholder(&mut ctx, entry_idx);
+    observe!("retype_demoted_copymemory_placeholder");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_thread_local_aggregate_prefix_stores(&mut ctx, function_idx);
     }
+    observe!("rewrite_thread_local_aggregate_prefix_stores");
     resources::collapse_late_pointer_and_opaque_wrappers(&mut ctx, entry_idx)?;
+    observe!("resources::collapse_late_pointer_and_opaque_wrappers");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_exact_raw_byte_block_memory(&mut ctx, function_idx);
     }
+    observe!("rewrite_exact_raw_byte_block_memory");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_raw_byte_pointer_wide_loads(&mut ctx, function_idx);
     }
+    observe!("rewrite_raw_byte_pointer_wide_loads");
     rewrite_flat_scalar_ptr_access_through_vector_array(&mut ctx, entry_idx);
+    observe!("rewrite_flat_scalar_ptr_access_through_vector_array");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_exact_raw_word_loads(&mut ctx, function_idx);
     }
+    observe!("rewrite_exact_raw_word_loads");
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_affine_raw_word_loads(&mut ctx, function_idx);
     }
+    observe!("rewrite_affine_raw_word_loads");
     let bound_buffer_vars = ctx.bound_buffer_vars.clone();
     resources::retire_dead_pointer_projections(
         &mut ctx,
         entry_idx,
         bound_buffer_vars.iter().copied(),
     );
+    observe!("resources::retire_dead_pointer_projections");
     decorate_ptr_access_chain_base_strides(&mut ctx);
+    observe!("decorate_ptr_access_chain_base_strides");
     ctx.emit_sidecar.buffer_root_source_types.clear();
     neutralize_private_placeholder_access_chains(&mut ctx, entry_idx)?;
+    observe!("neutralize_private_placeholder_access_chains");
     resources::redirect_zero_heap_slots(&mut ctx);
+    observe!("resources::redirect_zero_heap_slots");
     ctx.phase_type_positions = None;
     ctx.module.types_global_values.append(&mut ctx.new_globals);
     let preserved_pointer_facts = ctx
@@ -3086,9 +3192,13 @@ pub(crate) fn transform_with_options_and_sidecar(
         .map(|fact| fact.id)
         .collect::<HashSet<_>>();
     crate::native::eliminate_dead_pointer_values_module(&mut ctx.module, &preserved_pointer_facts);
+    observe!("crate::native::eliminate_dead_pointer_values_module");
     crate::native::construct_workgroup_atomic_floats_module(&mut ctx.module);
+    observe!("crate::native::construct_workgroup_atomic_floats_module");
     crate::native::construct_atomic_storage_image_formats_module(&mut ctx.module);
+    observe!("crate::native::construct_atomic_storage_image_formats_module");
     crate::native::close_private_vector_word_views_module(&mut ctx.module);
+    observe!("crate::native::close_private_vector_word_views_module");
     if let Some(address_table) =
         crate::native::construct_interface_cross_binding_pointer_phis_module(
             &mut ctx.module,
@@ -3097,63 +3207,85 @@ pub(crate) fn transform_with_options_and_sidecar(
     {
         ctx.interface_buffer_var(address_table);
     }
+    observe!("construct_interface_cross_binding_pointer_phis_module");
     decorate_ptr_access_chain_base_strides(&mut ctx);
+    observe!("decorate_ptr_access_chain_base_strides");
 
     debug_phase!("integer lowering start");
     if std::env::var_os("NVMTL_I64_HALVES").is_some() {
         lower_scalar_i64_arithmetic_to_u32_halves(&mut ctx);
+        observe!("lower_scalar_i64_arithmetic_to_u32_halves");
     }
 
     debug_phase!("workgroup/finalize start");
     if matches!(stage, Stage::Kernel) {
         workgroup::unroll_small_workgroup_atomic_loops(&mut ctx, entry_idx);
+        observe!("workgroup::unroll_small_workgroup_atomic_loops");
         if std::env::var_os("NVMTL_WG_ZERO").is_some() {
             workgroup::zero_initialize_workgroup_memory(&mut ctx, entry_idx);
+            observe!("workgroup::zero_initialize_workgroup_memory");
         }
     }
     prune_unreachable_blocks(&mut ctx.module);
+    observe!("prune_unreachable_blocks");
     materialize_selected_subgroup_results(&mut ctx);
+    observe!("materialize_selected_subgroup_results");
 
     resources::sink_loop_header_texture_array_loads(&mut ctx, entry_idx);
+    observe!("resources::sink_loop_header_texture_array_loads");
     resources::route_texture_array_elements_through_heap(&mut ctx, entry_idx);
+    observe!("resources::route_texture_array_elements_through_heap");
     ctx.emit_sidecar.local_pointer_field_stores.clear();
     ctx.emit_sidecar.aggregate_pointer_values.clear();
     finalize(&mut ctx, entry_idx, &stage, frag, vert)?;
+    observe!("finalize");
     for function_idx in 0..ctx.module.functions.len() {
         drop_overindexed_zero_tail(&mut ctx, function_idx);
     }
+    observe!("drop_overindexed_zero_tail");
     for function_idx in 0..ctx.module.functions.len() {
         lower_private_low_byte_word_load(&mut ctx, function_idx);
     }
+    observe!("lower_private_low_byte_word_load");
     for function_idx in 0..ctx.module.functions.len() {
         narrow_access_chain_indices(&mut ctx, function_idx);
     }
+    observe!("narrow_access_chain_indices");
     split_workgroup_ptr_access_chain_descent(&mut ctx, entry_idx);
+    observe!("split_workgroup_ptr_access_chain_descent");
     decorate_ptr_access_chain_base_strides(&mut ctx);
+    observe!("decorate_ptr_access_chain_base_strides");
     ctx.module.types_global_values.append(&mut ctx.new_globals);
     stage_input::drop_unconsumed_placeholder_descriptor_loads(&mut ctx);
+    observe!("stage_input::drop_unconsumed_placeholder_descriptor_loads");
     module_cleanup::drop_unreferenced_global_variables(&mut ctx.module);
+    observe!("module_cleanup::drop_unreferenced_global_variables");
     module_cleanup::gc_dead_globals(&mut ctx);
+    observe!("module_cleanup::gc_dead_globals");
     if !crate::env_vars::no_latch_trampoline_fold() {
         let folded = latch_trampoline::fold_latch_break_trampolines(&mut ctx.module);
+        observe!("latch_trampoline::fold_latch_break_trampolines");
         if retry_debug && folded > 0 {
             eprintln!("[retry-debug] passes: folded {folded} do-while latch trampoline(s)");
         }
     }
     if !crate::env_vars::no_widen_shl() {
         let widened = widen_shl::widen_masked_shifts(&mut ctx.module);
+        observe!("widen_shl::widen_masked_shifts");
         if retry_debug && widened > 0 {
             eprintln!("[retry-debug] passes: widened {widened} masked 16-bit shift(s)");
         }
     }
     if !crate::env_vars::no_byte_words() {
         let worded = byte_words::word_back_function_byte_arrays(&mut ctx.module);
+        observe!("byte_words::word_back_function_byte_arrays");
         if retry_debug && worded > 0 {
             eprintln!("[retry-debug] passes: word-backed {worded} Function byte variable(s)");
         }
     }
     if !crate::env_vars::no_load_hoist() {
         let hoisted = ldhoist::hoist_device_loads(&mut ctx.module);
+        observe!("ldhoist::hoist_device_loads");
         if retry_debug && hoisted > 0 {
             eprintln!(
                 "[retry-debug] passes: hoisted {hoisted} device load(s) above threadgroup stores"
@@ -3190,6 +3322,7 @@ pub(crate) fn transform_with_options_and_sidecar(
         })
         .map(|_| crate::reflect::RAY_INSTANCE_USER_ID_TABLE_BINDING);
     Ok(Transformed {
+        contract_origin: verifier.and_then(|tracker| tracker.first),
         module: ctx.module,
         sidecar: ctx.emit_sidecar,
         placeholder_descriptor_bindings,

@@ -419,6 +419,7 @@ pub(super) fn build_stage_input(
     frag: Option<&FragMeta>,
     vert: Option<&VertMeta>,
     kern: Option<&KernMeta>,
+    mut verifier: Option<&mut super::verify::Tracker>,
 ) -> Result<HashMap<Word, Instruction>, String> {
     let descriptor_layout = ctx.descriptor_layout;
     let defs = type_defs(&ctx.module);
@@ -2318,7 +2319,13 @@ pub(super) fn build_stage_input(
             all_defs.entry(id).or_insert_with(|| g.clone());
         }
     }
+    if let Some(tracker) = verifier.as_deref_mut() {
+        tracker.observe(ctx, "build_stage_input");
+    }
     split_explicit_layout_type_aliases(ctx, &buffer_structs, &mut all_defs);
+    if let Some(tracker) = verifier {
+        tracker.observe(ctx, "split_explicit_layout_type_aliases");
+    }
     for g in &ctx.new_globals {
         if let Some(id) = g.result_id {
             all_defs.entry(id).or_insert_with(|| g.clone());
