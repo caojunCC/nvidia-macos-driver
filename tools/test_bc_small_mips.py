@@ -12,6 +12,8 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 source_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root/'plugin/nvmtl_vk.c'
 source = source_path.read_text()
+if '#include "nvmtl_image_spec.h"' in source:
+    source += (root / 'plugin/nvmtl_image_spec.h').read_text()
 
 
 def function(signature):
@@ -41,6 +43,12 @@ static VkImageCopy region;
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c) {}
 static void img_to(nvk_cmdbuf *c, nvk_image *i, VkImageLayout l,
                   VkAccessFlags a, VkAccessFlags b, VkPipelineStageFlags s, VkPipelineStageFlags t) { i->layout=l; }
+static int nvmtl_img_transition_range(nvk_cmdbuf *c, nvk_image *i, uint32_t mip, uint32_t levels,
+                                      uint32_t layer, uint32_t count, VkImageLayout layout,
+                                      VkAccessFlags a, VkAccessFlags b, VkPipelineStageFlags s, VkPipelineStageFlags t) {
+    img_to(c, i, layout, a, b, s, t);
+    return 0;
+}
 static void pvkCmdCopyImage(VkCommandBuffer cb, VkImage a, VkImageLayout al, VkImage b,
                           VkImageLayout bl, uint32_t n, const VkImageCopy *regions) {
     calls++; region=*regions;
@@ -53,6 +61,8 @@ static void check(int ok, const char *name) {
     'int nvmtl_vk_format_block(',
     'static VkImageAspectFlags nvmtl_barrier_aspect(',
     'static inline uint32_t nvmtl_lvl(',
+    *(['static inline uint32_t nvmtl_img_mip_slices('] if 'nvmtl_img_mip_slices(' in source else []),
+    *(['static int nvmtl_copy_layouts('] if 'nvmtl_copy_layouts(' in source else []),
     'int nvmtl_vk_cmd_copy_image_sub3(',
 ]) + r'''
 static int copy(nvk_image *s, nvk_image *d, unsigned sl, unsigned dl,

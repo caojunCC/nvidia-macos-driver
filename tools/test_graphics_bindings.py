@@ -26,6 +26,7 @@ fixture = r'''
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
 static unsigned descriptor_calls, pipeline_calls;
+static int g_vvl;
 enum { NVMTL_SLOT_BUF = 1 };
 typedef struct { unsigned char kind; void *h; size_t off, size; uint64_t address; } nvmtl_slot;
 typedef struct { nvmtl_slot s[2][321]; } nvmtl_bindtable;

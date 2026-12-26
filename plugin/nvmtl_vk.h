@@ -22,6 +22,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  uint32_t reg; /* handle in the live GPU-range registry (nvmtl_live.h), 0 when unregistered */
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
+                 uint32_t external_handle_type;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
@@ -29,11 +30,35 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
 #include "nvmtl_live.h"
 #include "nvmtl_slots.h"
 #include "nvmtl_nvk_layout.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token;
+typedef struct nvk_image { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint64_t up_token;
                  void *pool; size_t poff, poollen; /* NVMTL_IMAGE_POOL: the pool block this image lives in and its reserved range */
                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
+                 uint64_t layout_id, last_submit;
+                 uint64_t *grace_seq;
+                 uint32_t layout_pending;
+                 uint8_t migrating;
+                 uint64_t sample_locations, *layer_locations;
+                 struct nvk_image *layout_next;
+                 uint8_t layout_mixed;
+                 uint32_t sub_layouts_inline[16];
+                 uint32_t *sub_layouts_heap;
+                 uint32_t sub_layouts_cap;
                  uint8_t hz_ut; } nvk_image;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+void nvmtl_img_reset_layout(nvk_image *img, uint32_t layout);
+int nvmtl_img_park(nvk_image *img, nvk_image *parked);
+
+typedef struct {
+    uint64_t id;
+    uint32_t sub, first, final;
+    uint64_t locations;
+    uint8_t initialize, deferred, wrote_locations;
+} nvk_layout_delta;
+typedef struct {
+    nvk_layout_delta local[32], *heap;
+    uint32_t count, capacity;
+    int failed;
+} nvk_layout_log;
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -43,7 +68,8 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_DEPTH 2u
 #define NVMTL_LOAD_STENCIL 4u
 #define NVMTL_LOAD_ALL 0x3ffu
-typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
+typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2]; uint64_t storage_slots[2][2];
+    void *dynamic_pipe;  /* compatible with vkCmdBeginRendering */
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask;
@@ -137,6 +163,8 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
+                 nvk_layout_log layouts;
+                 void *layout_pre;
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
@@ -321,6 +349,7 @@ nvmtl_inflight *nvmtl_vk_inflight_new(void);
 void nvmtl_vk_inflight_free(nvmtl_inflight *f);
 int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8);
 void nvmtl_vk_res1_stats(uint64_t out[6]);
+void nvmtl_vk_migration_finish(nvk_image *image, nvk_image *replacement, int success);
 int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_out);
 void nvmtl_vk_image_free_backing(nvk_image *old);
 int nvmtl_vk_vram_room(uint64_t want);
@@ -382,7 +411,8 @@ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t
     float clear[NVMTL_NCOL][4]; nvk_image *ds; void *dsview; float clear_depth; uint32_t clear_stencil, load, load_dontcare, w, h;
     uint32_t layers; nvk_image *dres; void *dresview; uint32_t dresmode, sresmode;
     nvmtl_sample_pattern sample_pattern; uint32_t depth_store_options, stencil_store_options;
-    uint32_t ds_level, ds_layer;
+    uint32_t ds_level, ds_layer, dres_level, dres_layer;
+    uint32_t res_level[NVMTL_NCOL], res_layer[NVMTL_NCOL];
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
     uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];  } nvk_pass;
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, view_mask; } nvk_rtsig;
@@ -395,7 +425,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
 int  nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask);   /* after the pass has ended: copy the colour attachments in mask */
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);
-int  nvmtl_vk_pass_kind(const nvk_pass *ps);
+int  nvmtl_vk_pass_kind(nvk_cmdbuf *c, const nvk_pass *ps);
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *front6, const uint32_t *back6);
 int  nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view);
 int  nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, void **out, uint32_t *w, uint32_t *h);
@@ -522,7 +552,8 @@ void nvmtl_vk_image_recycled(nvk_image *i);   /* a parked image was taken back i
 int nvmtl_vk_heap_zero(nvk_heap *h, const char *what);   /* clear a fresh heap to zero before its first placement (NVMTL_HEAP_ZERO) */
 int  nvmtl_vk_format_block(uint32_t vkfmt, uint32_t *bw, uint32_t *bh, uint32_t *block_bytes);
 static inline uint32_t nvmtl_vk_layers_for_type(uint32_t t, uint32_t n) { n = n ? n : 1; return (t == 1 || t == 3 || t == 8) ? n : t == 5 ? 6u : t == 6 ? 6u * n : 1u; }
-int nvmtl_vk_image_needs_sampling_transition(const nvk_image *img);
+int nvmtl_vk_cmd_sample_range(nvk_cmdbuf *c, nvk_image *img, uint32_t mip, uint32_t levels, uint32_t layer, uint32_t count);
+int nvmtl_vk_cmd_sample_ready(nvk_cmdbuf *c, nvk_image *img, uint32_t mip, uint32_t levels, uint32_t layer, uint32_t count);
 int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storage);
 int  nvmtl_vk_image_view_create_range(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer, uint32_t layerCount, uint32_t mtl_view_type, void **out_view);
 int  nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer, uint32_t layerCount, uint32_t mtl_view_type, void **out_view);
@@ -540,10 +571,10 @@ int  nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, n
 int  nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                         const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out);
 int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
-int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
-int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
+int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
+int  nvmtl_vk_depth_create_full_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t mtl_type, uint32_t layers, uint32_t mips, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
-int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
+int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
 int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
 int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

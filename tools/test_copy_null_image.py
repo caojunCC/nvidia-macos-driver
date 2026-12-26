@@ -13,6 +13,8 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 source_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'plugin/nvmtl_vk.c'
 source = source_path.read_text()
+if '#include "nvmtl_image_spec.h"' in source:
+    source += (root / 'plugin/nvmtl_image_spec.h').read_text()
 
 
 def function(signature, required=True):
@@ -46,6 +48,12 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c) {}
 static void img_to(nvk_cmdbuf *c, nvk_image *i, VkImageLayout l,
                    VkAccessFlags a, VkAccessFlags b, VkPipelineStageFlags s, VkPipelineStageFlags t) {
     barriers++; if (!i->img) { fprintf(stderr, "FAIL: a null VkImage reached the layout barrier\n"); errors++; } i->layout = l; }
+static int nvmtl_img_transition_range(nvk_cmdbuf *c, nvk_image *i, uint32_t mip, uint32_t levels,
+                                      uint32_t layer, uint32_t count, VkImageLayout layout,
+                                      VkAccessFlags a, VkAccessFlags b, VkPipelineStageFlags s, VkPipelineStageFlags t) {
+    img_to(c, i, layout, a, b, s, t);
+    return 0;
+}
 static void pvkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r) { copies++; }
 static void pvkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage i, VkImageLayout l, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { copies++; }
 static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "ok  " : "FAIL", name); if (!ok) errors++; }
@@ -55,6 +63,8 @@ static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "
     ('static VkImageAspectFlags nvmtl_copy_aspect(', True),
     ('static inline uint32_t nvmtl_lvl(', True),
     ('static inline uint32_t nvmtl_blocks(', True),
+    ('static inline uint32_t nvmtl_img_mip_slices(', False),
+    ('static uint32_t nvmtl_image_planes(', False),
     ('static int nvmtl_copy_has_image(', False),
     ('static int nvmtl_copy_into_multisample(', False),
     ('int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(', True),

@@ -21,6 +21,7 @@ src = open(path).read().split("\n")
 ALLOWED = {
     "nvmtl_vk_image_view_destroy", "nvmtl_vk_texel_view_destroy",          # the deferring routines
     "nvmtl_vk_image_destroy_now", "nvmtl_vk_texel_view_destroy_now", "nvmtl_image_grace_reap",   # the reaper's destroy paths
+    "nvmtl_dlss_views_drop",                                               # cached views retire with their image, checked below
     "nvmtl_failed_image",                                                   # creation failure: never indexed
     "nvmtl_cmd_retire", "nvmtl_vk_cmd_retire_view",                        # attachment views, never heap slots
     "nvmtl_vk_image_view_create_range_swz",                                # a probe view destroyed at once
@@ -34,6 +35,8 @@ for n, line in enumerate(src, 1):
     if m and not line.startswith((" ", "\t")) and not line.strip().endswith(";"):
         current = m.group(1); bodies.setdefault(current, [])
     if current: bodies[current].append(line)
+    if re.search(r"\bnvmtl_dlss_views_drop\s*\(", line) and not line.startswith("static void "):
+        if current != "nvmtl_vk_image_destroy_now": bad.append((n, current, line.strip()[:100]))
     if re.search(r"\bpvkDestroy(ImageView|BufferView)\s*\(", line) and not line.strip().startswith("//"):
         if current not in ALLOWED: bad.append((n, current, line.strip()[:100]))
 missing = [f for f in MUST_DEFER if f not in bodies or not any("nvmtl_image_grace_on()" in l for l in bodies[f])]
