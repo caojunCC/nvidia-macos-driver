@@ -9,10 +9,9 @@
 #include <vulkan/vulkan_core.h>
 #include "nvmtl_vk.h"
 static void nvlog(const char *f, ...) { (void)f; }
-const char *nvmtl_log_path(void) { return "/dev/null"; }
-static VkDevice g_dev; static PFN_vkGetDeviceProcAddr pvkGetDeviceProcAddr;
+FILE *nvmtl_log_begin(void) { return NULL; }
+void nvmtl_log_end(FILE *f) { (void)f; }
 static int g_barriers;
-static int g_hz_dynr;
 static void stub_barrier(VkCommandBuffer cb, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags d, uint32_t n, const VkMemoryBarrier *m,
                          uint32_t nb, const VkBufferMemoryBarrier *bb, uint32_t ni, const VkImageMemoryBarrier *ib) { g_barriers++; }
 static PFN_vkCmdPipelineBarrier pvkCmdPipelineBarrier = stub_barrier;
@@ -20,9 +19,6 @@ static PFN_vkCmdPipelineBarrier pvkCmdPipelineBarrier = stub_barrier;
 static void nvmtl_fx_note_barrier(VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStageFlags ds, uint32_t nm, const VkMemoryBarrier *m,
                                   uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) { (void)cb; (void)ss; (void)ds; (void)nm; (void)m; (void)nb; (void)b; (void)ni; (void)im; }
 static VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_SHADER_READ_BIT; }
-static int nvmtl_fbfetch_on(void) { return 0; }
-static VkImageLayout nvmtl_image_access_layout(VkImageLayout l) { return l; }
-static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float c[4]) { (void)cv; (void)fmt; (void)c; }
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
 int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view) { return 0; }
 int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view) { return 0; }
@@ -53,7 +49,7 @@ static void enc(hz_state *s, hz_ent *list, int n) { s->npend = 0; s->pend_all = 
 int main(void)
 {
     setenv("NVMTL_HAZARD", "census", 1);
-    hz_state *s = malloc(sizeof *s); hz_init(s, (VkCommandBuffer)(uintptr_t)0x1000); s->all = 0;
+    hz_state *s = calloc(1, sizeof *s); hz_init(s, (VkCommandBuffer)(uintptr_t)0x1000); s->all = 0;
     void *A = (void *)(uintptr_t)0x10000, *B = (void *)(uintptr_t)0x20000;
 
     // encoder 1 writes A[0,4K) and reads B whole

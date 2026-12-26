@@ -4532,11 +4532,12 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     NVMTLRenderPipelineState *p = (NVMTLRenderPipelineState *)ps;
     if (!p) { nvlog("encoder: nil render pipeline refused"); return; }
     if (p->_tileFn) { _tilePs = p; return; }   // a tile pipeline: dispatchThreadsPerTile runs it between render-pass segments
-    if (_begun && !nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
+    const BOOL needsClassic = _begun && _cb->_c.hz_dyn && !p->_p.dynamic_pipe;
+    if (_begun && (needsClassic || !nvmtl_vk_pipeline_compatible(&_passSig, &p->_p))) {
         static int refuse = -1;   // NVMTL_NO_PASS_TRANSITION=1: the old refusal instead of the transition below (a split switch)
         if (refuse < 0) { const char *e = getenv("NVMTL_NO_PASS_TRANSITION"); refuse = e && e[0] == '1';
             if (refuse) nvlog("encoder: an incompatible render pipeline is REFUSED, not transitioned (NVMTL_NO_PASS_TRANSITION=1)"); }
-        if (refuse) { nvlog("encoder: incompatible render pipeline refused before changing draw state"); return; }
+        if (refuse && !needsClassic) { nvlog("encoder: incompatible render pipeline refused before changing draw state"); return; }
         // Metal can omit unused attachments in a later pipeline. Vulkan requires a new compatible pass: end this one,
         // keep every attachment an earlier segment used, preserve the encoder's dynamic state and begin again below.
         // Refusing the pipeline instead dropped every draw until the next compatible one: Cyberpunk's parallel render
@@ -4554,7 +4555,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
                                  k, keep, _passSig.ncol, _passSig.has_depth, _passSig.samples, p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?");
     }
-    if (_begun && (p->_p.fetch_mask || (_cb->_c.hz_dyn && !p->_p.dynamic_pipe)) && nvmtl_hz_mode())
+    if (_begun && p->_p.fetch_mask && nvmtl_hz_mode())
         [self nvmtlHzForceFull];
     _ps = p;
     nvmtl_retain_resource(_cb, p);
@@ -5287,14 +5288,14 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 // only the barriers a render pass declares for itself, and ours declares none for a sampled read of an attachment: the
 // read could return what the target held before the pass. So the pass ends and resumes with every attachment loaded.
 - (void)nvmtlBarrierOnTargets:(BOOL)targets {
-    if (targets && _begun) { [self nvmtlHzRestart:NO]; return; }
+    if ((targets || _cb->_c.hz_dyn) && _begun) { [self nvmtlHzRestart:NO]; return; }
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }
 - (void)textureBarrier { [self nvmtlBarrierOnTargets:YES]; }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
-    if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO]; return; }
+    if (_cb->_c.hz_dyn) { [self nvmtlHzRestart:NO]; return; }
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }

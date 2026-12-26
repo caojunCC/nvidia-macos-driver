@@ -18,12 +18,12 @@ objc = read("NVMTLObjects.m"); vk = read("nvmtl_vk.c"); hdr = read("nvmtl_hazard
 # hook: (source, pattern, least count)
 hooks = [
     ("nvmtl_vk.c", r"#include \"nvmtl_hazard.h\"", 1),
-    ("nvmtl_vk.c", r"\bhz_pass_decide\(", 1), ("nvmtl_vk.c", r"\bhz_pass_enter\(", 1), ("nvmtl_vk.c", r"\bnvmtl_hz_begin_rendering\(", 1),
+    ("nvmtl_vk.c", r"\bhz_pass_decide\(", 1), ("nvmtl_vk.c", r"\bhz_pass_enter\(", 1), ("nvmtl_vk.c", r"\bpvkCmdBeginRendering\(", 1),
     ("nvmtl_vk.c", r"\bnvmtl_hz_pass_exit\(", 1), ("nvmtl_vk.c", r"\bnvmtl_hz_slot_bound\(", 1),
     ("nvmtl_vk.c", r"\bnvmtl_hz_pend_res\(", 1), ("nvmtl_vk.c", r"\bnvmtl_hz_pend_clear\(", 1),
     ("nvmtl_vk.c", r"\bnvmtl_hz_clean_src\(", 1), ("nvmtl_vk.c", r"\bnvmtl_hz_full_barrier\(", 1),
     ("nvmtl_vk.c", r"\bnvmtl_hz_forget\(", 1), ("nvmtl_vk.c", r"HZS_CLEAR", 1),
-    ("nvmtl_vk.c", r"pvkCmdEndRendering\(c->cb\)", 1), ("nvmtl_vk.c", r"\bg_hz_dynr = ", 1),
+    ("nvmtl_vk.c", r"pvkCmdEndRendering\(c->cb\)", 1), ("nvmtl_vk.c", r"\bg_dynr_enabled = ", 1),
     ("nvmtl_vk.c", r"out->hz_off = ", 4),   # placed colour, placed depth, buffer-backed, pooled images
     ("NVMTLObjects.m", r"\bnvmtl_hz_use_heap\(", 1), ("NVMTLObjects.m", r"_hzLegacy = YES", 3),
     ("NVMTLObjects.m", r"\bnvmtl_hz_draw\(", 1), ("NVMTLObjects.m", r"\bnvmtl_hz_dispatch\(", 1),

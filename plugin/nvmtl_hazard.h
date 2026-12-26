@@ -156,24 +156,6 @@ int nvmtl_hz_heaps_all(void)
 }
 void nvmtl_hz_shadow(int on) { t_hz.shadow = on; }
 
-static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float c[4]);
-static PFN_vkCmdBeginRendering pvkCmdBeginRendering;
-static PFN_vkCmdEndRendering pvkCmdEndRendering;
-static int nvmtl_hz_dyn_ready(void)
-{
-    static int r = -1;
-    if (r < 0) {
-        if (g_hz_dynr && g_dev && hzm() == 1) {
-            pvkCmdBeginRendering = (PFN_vkCmdBeginRendering)pvkGetDeviceProcAddr(g_dev, "vkCmdBeginRendering");
-            pvkCmdEndRendering = (PFN_vkCmdEndRendering)pvkGetDeviceProcAddr(g_dev, "vkCmdEndRendering");
-        }
-        r = hzm() == 1 ? pvkCmdBeginRendering && pvkCmdEndRendering : g_hz_dynr;   // census: what real mode would find
-        nvlog("vk: hazard passes %s", r ? "begin with vkCmdBeginRendering when eligible (no render-pass dependencies)"
-                                          : "keep their render passes - dynamicRendering is unavailable");
-    }
-    return r;
-}
-
 static inline uint32_t hz_hb(const void *mem, uint64_t bin)
 { return (uint32_t)(((((uint64_t)(uintptr_t)mem >> 4) * 0x9E3779B97F4A7C15ull) ^ (bin * 0xC2B2AE3D27D4EB4Full)) >> 52) & (HZ_HB - 1); }
 static inline uint32_t hz_hm(const void *mem)
@@ -642,43 +624,6 @@ static void nvmtl_hz_pass_exit(nvk_cmdbuf *c)
     if (!s->nodep) hz_reset(s);   // the render pass's end dependency ordered everything in it
     s->nodep = 0;
 }
-static VkImageLayout nvmtl_hz_colour_layout(uint32_t ncol)
-{
-    return nvmtl_fbfetch_on() && ncol ? VK_IMAGE_LAYOUT_GENERAL : nvmtl_image_access_layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-}
-static void nvmtl_hz_begin_rendering(nvk_cmdbuf *c, const nvk_pass *ps, const nvk_pipeline *p, uint32_t ncol, const uint32_t *cf)
-{
-    VkRenderingAttachmentInfo col[NVMTL_NCOL]; memset(col, 0, sizeof col);
-    const VkImageLayout cl = nvmtl_hz_colour_layout(ncol);
-    for (uint32_t i = 0; i < ncol; i++) {
-        col[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        if (!cf[i]) continue;   // no view: the slot is unused, as VK_ATTACHMENT_UNUSED was in the render pass
-        col[i].imageView = (VkImageView)ps->colview[i]; col[i].imageLayout = cl;
-        col[i].loadOp = (ps->load & NVMTL_LOAD_COLOUR(i)) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        col[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        nvmtl_clear_colour(&col[i].clearValue.color, cf[i], ps->clear[i]);
-    }
-    VkRenderingAttachmentInfo dep = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO }, sten = dep;
-    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, { { 0, 0 }, { ps->w, ps->h } }, 1, 0, ncol, ncol ? col : NULL, NULL, NULL };
-    if (p->has_depth) {
-        const uint32_t df = p->dfmt ? p->dfmt : VK_FORMAT_D32_SFLOAT;
-        const int has_s = df == VK_FORMAT_D16_UNORM_S8_UINT || df == VK_FORMAT_D24_UNORM_S8_UINT || df == VK_FORMAT_D32_SFLOAT_S8_UINT || df == VK_FORMAT_S8_UINT;
-        const VkImageLayout dl = nvmtl_image_access_layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        dep.imageView = (VkImageView)ps->dsview; dep.imageLayout = dl; dep.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        dep.loadOp = (ps->load & NVMTL_LOAD_DEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        dep.clearValue.depthStencil.depth = ps->clear_depth; dep.clearValue.depthStencil.stencil = ps->clear_stencil;
-        if (df != VK_FORMAT_S8_UINT) ri.pDepthAttachment = &dep;
-        if (has_s) {
-            // a pipeline without stencil leaves it as it was (the render pass did not store it; loading is the superset)
-            sten = dep;
-            sten.loadOp = p->has_stencil && !(ps->load & NVMTL_LOAD_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            ri.pStencilAttachment = &sten;
-        }
-    }
-    pvkCmdBeginRendering(c->cb, &ri);
-    c->hz_dyn = 1;
-}
-
 // A draw in a pass begun without a barrier: its new bindings against earlier encoders. Real mode returns 1 when the
 // encoder must restart the pass behind a full barrier; census counts that, resets the model and returns 0.
 static int hz_draw_impl(nvk_cmdbuf *c)
