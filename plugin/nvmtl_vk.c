@@ -146,6 +146,7 @@ static inline const char *nvmtl_icd_lib_path(void) {
 
 static void *g_lib;
 static int g_sample_loader_unwrapped;
+static int g_vvl, g_vvl_sync;
 static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev; static VkQueue g_queue;
 static int g_dlss_exts;   // the device was created with the extensions DLSS needs (nvmtl_dlss_device_exts)
 static int g_hz_dynr;   // the device enabled dynamicRendering (hazard-model passes begin with vkCmdBeginRendering)
@@ -975,33 +976,82 @@ static int nvmtl_sample_loader_diagnostic(void)
     }
     free(ext); return settings && validation;
 }
+static void nvmtl_vvl_paths(void)
+{
+    setenv("VK_ICD_FILENAMES", "/Library/GPUBundles/nvmtl/nvk_icd.json", 0);
+    const char *sdk = getenv("VULKAN_SDK");
+    const char *root = sdk ? sdk : getenv("HOME");
+    if (!root || !*root) return;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s%s/share/vulkan/explicit_layer.d",
+                     root, sdk ? "" : "/VulkanSDK/1.4.363.1/macOS");
+    if (n > 0 && n < sizeof path && access(path, R_OK | X_OK) == 0) {
+        setenv("VK_ADD_LAYER_PATH", path, 0);
+        setenv("VK_LAYER_PATH", path, 0);
+    }
+}
+
+static VkBool32 VKAPI_PTR nvmtl_vvl_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+                                       const VkDebugUtilsMessengerCallbackDataEXT *d, void *user)
+{
+    (void)type; (void)user;
+    const char *tag = sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "[VVL-ERR]" : "[VVL-WARN]";
+    const char *id = d->pMessageIdName ?: "unknown";
+    char *line = strdup(d->pMessage ?: "(no message)");
+    if (line) for (char *c = line; *c; ++c) if ((unsigned char)*c < 0x20) *c = ' ';
+    const char *message = line ?: "(allocation failed)";
+    fprintf(stderr, "%s %s %s\n", tag, id, message);
+    nvlog("%s %s %s", tag, id, message);
+    free(line);
+    return VK_FALSE;
+}
+
+static VkDebugUtilsMessengerCreateInfoEXT nvmtl_vkmsg_info(void)
+{
+    return (VkDebugUtilsMessengerCreateInfoEXT){ VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, NULL, 0,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+        g_vvl ? nvmtl_vvl_cb : nvmtl_vkmsg_cb, NULL };
+}
+
 static VkResult nvmtl_vkmsg_create_instance(VkInstanceCreateInfo *ici)
 {
     VkInstanceCreateInfo original = *ici;
     const char *ext[16]; uint32_t count = original.enabledExtensionCount;
     if (count > 13) return pvkCreateInstance(ici, NULL, &g_inst);
     for (uint32_t i = 0; i < count; ++i) ext[i] = original.ppEnabledExtensionNames[i];
-    g_vkmsg_want = nvmtl_vkmsg_listed();
+    g_vkmsg_want = g_vvl || nvmtl_vkmsg_listed();
     const uint32_t diagnostic_count = count;
     if (g_vkmsg_want) ext[count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    g_sample_loader_unwrapped = !original.enabledLayerCount && nvmtl_sample_loader_diagnostic();
-    VkBool32 wrap = VK_FALSE;
-    VkLayerSettingEXT setting = { "VK_LAYER_KHRONOS_validation", "unique_handles",
-        VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &wrap };
+    g_sample_loader_unwrapped = g_vvl || (!original.enabledLayerCount && nvmtl_sample_loader_diagnostic());
+    const char *layer = "VK_LAYER_KHRONOS_validation";
+    VkBool32 off = VK_FALSE;
+    VkLayerSettingEXT options[] = {
+        { layer, "unique_handles", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off },
+        { layer, "enable_message_limit", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off },
+    };
+    VkDebugUtilsMessengerCreateInfoEXT startup;
+    const void *chain = original.pNext;
+    if (g_vvl) {
+        startup = nvmtl_vkmsg_info();
+        startup.pNext = chain;
+        chain = &startup;
+    }
+    // The legacy sample-depth diagnostic always requests synchronization validation.
+    int use_sync = !g_vvl || g_vvl_sync;
     VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
     VkValidationFeaturesEXT validation = { VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
-        original.pNext, 1, &sync, 0, NULL };
+        chain, 1, &sync, 0, NULL };
     VkLayerSettingsCreateInfoEXT settings = { VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT,
-        &validation, 1, &setting };
-    const char *layer = "VK_LAYER_KHRONOS_validation";
+        use_sync ? &validation : chain, g_vvl ? 2u : 1u, options };
     if (g_sample_loader_unwrapped) {
         ext[count++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
-        ext[count++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
+        if (use_sync) ext[count++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
         ici->pNext = &settings; ici->enabledLayerCount = 1; ici->ppEnabledLayerNames = &layer;
     }
     ici->enabledExtensionCount = count; ici->ppEnabledExtensionNames = count ? ext : NULL;
     VkResult r = pvkCreateInstance(ici, NULL, &g_inst);
-    if (r != VK_SUCCESS && g_vkmsg_want) {
+    if (r != VK_SUCCESS && g_vkmsg_want && !g_vvl) {
 
         for (uint32_t i = diagnostic_count; i + 1 < count; ++i) ext[i] = ext[i + 1];
         --count; g_vkmsg_want = 0;
@@ -1019,12 +1069,13 @@ static void nvmtl_vkmsg_arm(void)
         return;
     }
     PFN_vkCreateDebugUtilsMessengerEXT c = (PFN_vkCreateDebugUtilsMessengerEXT)pvkGetInstanceProcAddr(g_inst, "vkCreateDebugUtilsMessengerEXT");
-    VkDebugUtilsMessengerCreateInfoEXT mi = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, NULL, 0,
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
-        nvmtl_vkmsg_cb, NULL };
+    VkDebugUtilsMessengerCreateInfoEXT mi = nvmtl_vkmsg_info();
     VkResult r = c ? c(g_inst, &mi, NULL, &g_vkmsg) : VK_ERROR_EXTENSION_NOT_PRESENT;
     if (r != VK_SUCCESS) { g_vkmsg = VK_NULL_HANDLE; nvlog("vk: NVK messages OFF: vkCreateDebugUtilsMessengerEXT %s %d", c ? "returned" : "is missing,", r); return; }
+    if (g_vvl) {
+        fprintf(stderr, "[VVL] VK_LAYER_KHRONOS_validation armed sync=%d\n", g_vvl_sync);
+        return;
+    }
     nvlog("vk: NVK messages ON: its own warnings and errors land here as \"nvk-reason:\"");
     const char *e = getenv("NVMTL_NVK_MESSAGES");
     if (e && !strcmp(e, "probe")) {
@@ -1133,7 +1184,14 @@ static int nvmtl_vk_initialize(void)
        though RADV compiles them. GCN 1/2 have no 16-bit ALU and keep shaderFloat16 off: their half modules stay refused,
        which is what keeps ACO from compiling half arithmetic it cannot lower there. A value the user set wins. */
     if (nvmtl_vk_vendor() == 0x1002) setenv("radv_enable_float16_gfx8", "true", 0);
-    g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
+    const char *vvl = getenv("NVMTL_VVL");
+    g_vvl = vvl && !strcmp(vvl, "1");
+    if (g_vvl) {
+        const char *sync = getenv("NVMTL_VVL_SYNC");
+        g_vvl_sync = sync && !strcmp(sync, "1");
+        nvmtl_vvl_paths();
+    }
+    g_lib = g_vvl ? NULL : dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
     if (g_lib) {
         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
         if (!pvkGetInstanceProcAddr)
@@ -1153,7 +1211,7 @@ static int nvmtl_vk_initialize(void)
             pnvk_reprio = (int (*)(int, unsigned long))dlsym(g_lib, "nvmtl_nvk_tsg_reprioritise_v1");
         }
         else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
-    } else {
+    } else if (!g_vvl) {
         nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
     }
     if (!pvkGetInstanceProcAddr) {
@@ -1162,7 +1220,7 @@ static int nvmtl_vk_initialize(void)
         if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
         if (!pvkGetInstanceProcAddr) { nvlog("vk: no vkGetInstanceProcAddr"); return -1; }
-        nvlog("vk: fell back to the loader at %s", NVMTL_LOADER);
+        nvlog(g_vvl ? "vk: validation loader at %s" : "vk: fell back to the loader at %s", NVMTL_LOADER);
     }
     pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
@@ -1171,6 +1229,14 @@ static int nvmtl_vk_initialize(void)
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
     VKCK(nvmtl_vkmsg_create_instance(&ici), "vkCreateInstance");
     nvmtl_vkmsg_arm();
+    if (g_vvl && !g_vkmsg) {
+        PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)pvkGetInstanceProcAddr(g_inst, "vkDestroyInstance");
+        if (di) di(g_inst, NULL);
+        g_inst = VK_NULL_HANDLE; g_sample_loader_unwrapped = 0; g_vkmsg_want = 0;
+        if (g_lib) { dlclose(g_lib); g_lib = NULL; }
+        pvkGetInstanceProcAddr = NULL;
+        return -1;
+    }
     INSTANCE_FNS(LOAD_I)
 
     uint32_t n = 0; VkResult er = pvkEnumeratePhysicalDevices(g_inst, &n, NULL);
@@ -1548,7 +1614,7 @@ static int nvmtl_vk_initialize(void)
             pvkGetDeviceProcAddr(g_dev, "vkNVMTLGetSampleDepthContractV1");
         pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))
             pvkGetDeviceProcAddr(g_dev, "vkNVMTLVerifySampleDepthImageV1");
-        nvlog("vk: sample-depth loader diagnostic unique_handles=false; synchronization/core validation retained");
+        if (!g_vvl) nvlog("vk: sample-depth loader diagnostic unique_handles=false; synchronization/core validation retained");
     }
 
     if (g_sample_locations && (!pnvk_sample_depth_contract || !pnvk_sample_depth_image ||
