@@ -24,6 +24,7 @@
 #include <vulkan/vulkan.h>
 #include <mach-o/loader.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_hostpin.h"
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
@@ -308,7 +309,8 @@ void nvmtl_heaps_dump(FILE *f, void (*emit)(void *, const char *));   /* NVMTLOb
 // submit that was in flight when the app freed it. vkDestroyBuffer releases the address at once, and NVK does not
 // wait for the GPU, so a per-frame buffer freed while a submit still stored through it was a page-table fault
 // attributed to whatever ran next. Same shape as the image grace and the page lifetime. NVMTL_BUFFER_GRACE=0 turns it off.
-typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; } nvmtl_bgrace;
+typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; void *completion; } nvmtl_bgrace;
+static nvmtl_bgrace *nvmtl_reserve_import_grace(void) { return calloc(1, sizeof(nvmtl_bgrace)); }
 static nvmtl_pl_state g_bg; static pthread_mutex_t g_bg_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvmtl_buffer_grace_on(void)
 {
@@ -1839,6 +1841,7 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 #define NVMTL_POOL_MAX   (4u << 20)
 #define NVMTL_POOL_KEEP  2
 static size_t g_bar1_bytes; static int g_bar1_off;
+static _Atomic uint64_t g_hostpin_live, g_hostpin_made, g_hostpin_refused;
 static int bar1_on(void)
 {
     static int env = -1;
@@ -2215,6 +2218,12 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
     if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, &out->buf) != VK_SUCCESS) {
         nvlog("vk: vkCreateBuffer refused an external-memory buffer of %zu bytes", size); out->buf = NULL; return -1; }
     VkMemoryRequirements mr; pvkGetBufferMemoryRequirements(g_dev, (VkBuffer)out->buf, &mr);
+    // An import cannot extend beyond the caller's mapped range.
+    if (mr.size > size) {
+        pvkDestroyBuffer(g_dev, (VkBuffer)out->buf, NULL);
+        out->buf = NULL;
+        return -1;
+    }
     int mt = memtype(mr.memoryTypeBits & mhp.memoryTypeBits,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mt < 0) { nvlog("vk: no host-visible memory type is both importable and valid for this buffer");
@@ -2237,6 +2246,53 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
     g_alloc_bytes += size; g_buf_made++;
     nvmtl_live_add(out, NVMTL_LV_IMPORTED);
     { static int said; if (!said++) nvlog("vk: imported the caller's pages as device memory — %zu bytes at %p, memory type %d", size, ptr, mt); }
+    return 0;
+}
+
+static uint64_t g_hostpin_budget_bytes; static pthread_once_t g_hostpin_once = PTHREAD_ONCE_INIT;
+static void nvmtl_hostpin_budget_init(void)
+{
+    uint64_t ram = 0; size_t l = sizeof ram;
+    if (sysctlbyname("hw.memsize", &ram, &l, NULL, 0) || !ram) ram = 8ull << 30;
+    const char *e = getenv("NVMTL_SHARED_HOSTPIN_BUDGET_MB");
+    g_hostpin_budget_bytes = nvmtl_hostpin_budget(ram, e);
+    nvlog("vk: hostpin: driver-pinned Shared buffers may hold %llu MB of %llu MB RAM, none under memory pressure (NVMTL_SHARED_HOSTPIN_BUDGET_MB=%s)",
+          (unsigned long long)(g_hostpin_budget_bytes >> 20), (unsigned long long)(ram >> 20), e ? e : "unset");
+}
+static int nvmtl_vm_pressure_level(void)
+{
+    int level = 0; size_t l = sizeof level;
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &l, NULL, 0) ? 0 : level;
+}
+int nvmtl_vk_buffer_create_hostpin(size_t size, nvk_buffer *out)
+{
+    memset(out, 0, sizeof *out);
+    if (nvmtl_vk_init() || !g_host_import || !g_host_align || !size) return -1;
+    const size_t len = nvmtl_hostpin_round(size, g_host_align);
+    if (!len) return -1;
+    pthread_once(&g_hostpin_once, nvmtl_hostpin_budget_init);
+    const int pressure = nvmtl_vm_pressure_level();
+    uint64_t live = atomic_load(&g_hostpin_live);
+    do {
+        if (!nvmtl_hostpin_admit(live, len, g_hostpin_budget_bytes, pressure)) {
+            const uint64_t n = atomic_fetch_add(&g_hostpin_refused, 1) + 1;
+            if (!(n & (n - 1))) nvlog("vk: hostpin: refused %zu bytes (%llu refusals so far): %llu MB live of %llu MB, memory pressure level %d",
+                                      len, (unsigned long long)n, (unsigned long long)(live >> 20),
+                                      (unsigned long long)(g_hostpin_budget_bytes >> 20), pressure);
+            return -1;
+        }
+    } while (!atomic_compare_exchange_weak(&g_hostpin_live, &live, live + len));
+    void *p = nvmtl_hostpin_map(len, g_host_align);
+    if (!p || nvmtl_vk_buffer_import_host(p, len, out)) {
+        if (p) munmap(p, len);
+        memset(out, 0, sizeof *out);
+        atomic_fetch_sub(&g_hostpin_live, (uint64_t)len);
+        return -1;
+    }
+    out->own_map = p; out->own_len = len; out->size = size; out->fresh = 1;
+    const uint64_t n = atomic_fetch_add(&g_hostpin_made, 1) + 1;
+    if (!(n & (n - 1))) nvlog("vk: hostpin: %llu Shared buffers placed in driver-pinned pages so far; %llu MB live now",
+                              (unsigned long long)n, (unsigned long long)(atomic_load(&g_hostpin_live) >> 20));
     return 0;
 }
 
@@ -9123,14 +9179,37 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     return 0;
 }
 
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
-void nvmtl_vk_buffer_destroy(nvk_buffer *b)
+static void nvmtl_complete_buffer_grace(nvmtl_bgrace *g, bool released)
+{
+    if (g->completion) {
+        dispatch_block_t callback = (__bridge_transfer dispatch_block_t)g->completion;
+        g->completion = NULL;
+        if (released) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), callback);
+    }
+    free(g);
+}
+static void nvmtl_finish_buffer_grace(nvmtl_bgrace *g)
+{
+    const int previous = t_grace_reaping;
+    t_grace_reaping = 1;
+    const bool released = nvmtl_vk_buffer_destroy_body(&g->b);
+    t_grace_reaping = previous;
+    nvmtl_complete_buffer_grace(g, released);
+}
+static void nvmtl_destroy_with_grace(nvk_buffer *b, nvmtl_bgrace *reserved)
 {
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b ? b->size : 0;
-    if (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on()) {
-        nvmtl_bgrace *g = calloc(1, sizeof *g);
+    const bool live = b && b->buf && g_state == 1 && !b->bind_lost;
+    if (reserved && !live) {
+        nvmtl_complete_buffer_grace(reserved, nvmtl_vk_buffer_destroy_body(b));
+        nvmtl_perf_note(NVP_BUFDEL, t0, n);
+        return;
+    }
+    if (reserved || (live && nvmtl_buffer_grace_on())) {
+        nvmtl_bgrace *g = reserved ? reserved : calloc(1, sizeof *g);
         if (g) {
             nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
             nvmtl_live_relabel(b, NVMTL_LV_DYING);
@@ -9139,7 +9218,7 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
             pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
             const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
             pthread_mutex_unlock(&g_bg_lock);
-            if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_destroy_body(&g->b); t_grace_reaping = 0; free(g); }
+            if (now) nvmtl_finish_buffer_grace(g);
             nvmtl_perf_note(NVP_BUFDEL, t0, n);
             return;
         }
@@ -9147,20 +9226,31 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
     nvmtl_vk_buffer_destroy_body(b);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
+void nvmtl_vk_buffer_destroy(nvk_buffer *b) { nvmtl_destroy_with_grace(b, NULL); }
+static void nvmtl_retire_import(nvk_buffer *b, nvmtl_bgrace *grace, dispatch_block_t completion)
+{
+    grace->completion = (__bridge_retained void *)[completion copy];
+    nvmtl_destroy_with_grace(b, grace);
+}
 // Graced buffers whose last possible reader has completed are destroyed now (called where the completed sequence advances).
 static void nvmtl_buffer_grace_reap(void)
 {
     nvmtl_pl_node *due; unsigned n;
-    pthread_mutex_lock(&g_bg_lock); n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due); pthread_mutex_unlock(&g_bg_lock);
-    t_grace_reaping = 1;
-    while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_bgrace *g = (nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)); nvmtl_vk_buffer_destroy_body(&g->b); free(g); }
-    t_grace_reaping = 0;
-    if (n && (g_bg.reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
-                                            (unsigned long long)g_bg.reaped, (unsigned long long)g_bg.ncool);
+    pthread_mutex_lock(&g_bg_lock);
+    n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due);
+    const uint64_t reaped = g_bg.reaped, cooling = g_bg.ncool;
+    pthread_mutex_unlock(&g_bg_lock);
+    while (due) {
+        nvmtl_pl_node *e = due;
+        due = e->cool;
+        nvmtl_finish_buffer_grace((nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)));
+    }
+    if (n && (reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
+                                            (unsigned long long)reaped, (unsigned long long)cooling);
 }
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
+static bool nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
 {
-    if (g_state != 1 || !b || !b->buf) return;
+    if (g_state != 1 || !b || !b->buf) return false;
     // Noted BEFORE the unmap below clears b->map: only a private buffer was ever charged to the
     // in-flight budget (`if (!host_visible) nvmtl_vk_budget_charge`), and BAR1 buffers are not charged.
     const int was_charged = b->map == NULL && !b->bar1;
@@ -9179,11 +9269,20 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
         if (said++ < 8) nvlog("residency (res3): freeing a buffer whose backing was INDETERMINATE - both allocations stay held (%llu MB in %llu buffers)",
                               (unsigned long long)(g_bind_lost_bytes >> 20), (unsigned long long)g_bind_lost);
         memset(b, 0, sizeof *b);
-        return;
+        return false;
     }
-    if (!b->placed && b->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL); g_alloc_bytes -= b->alloc;
-                                if (was_charged) nvmtl_vk_budget_discharge(b->alloc); }
+    const bool freed = !b->placed && b->mem;
+    if (freed) {
+        pvkFreeMemory(g_dev, (VkDeviceMemory)b->mem, NULL);
+        g_alloc_bytes -= b->alloc;
+        if (was_charged) nvmtl_vk_budget_discharge(b->alloc);
+        if (b->own_map && b->own_len) {
+            munmap(b->own_map, b->own_len);
+            atomic_fetch_sub(&g_hostpin_live, (uint64_t)b->own_len);
+        }
+    }
     memset(b, 0, sizeof *b);
+    return freed;
 }
 
 void nvmtl_vk_buffer_retire(nvk_buffer *b)
@@ -10672,18 +10771,24 @@ int nvmtl_vk_texel_view_create(nvk_buffer *b, size_t offset, size_t range, uint3
     *alias = *view = NULL; if (storage_ok) *storage_ok = 0;
     if (!nvmtl_vk_texel_on()) { nvlog("texel buffer: not carried on this device (mutable descriptors %d, vkCreateBufferView %s)", g_mutable, pvkCreateBufferView ? "yes" : "NO"); return -1; }
     if (!b || !b->buf || !b->mem) { nvlog("texel buffer: the buffer has no memory of its own (pooled/imported) — not carried"); return -1; }
-    if (!range || offset + range > b->size) { nvlog("texel buffer: [%zu,+%zu) is outside the %zu-byte buffer", offset, range, b->size); return -1; }
+    if (!range || offset > b->size || range > b->size - offset) { nvlog("texel buffer: [%zu,+%zu) is outside the %zu-byte buffer", offset, range, b->size); return -1; }
     static PFN_vkGetPhysicalDeviceFormatProperties gfp; if (!gfp) gfp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
     VkFormatProperties fp = { 0 }; if (gfp) gfp(g_pdev, (VkFormat)vkfmt, &fp);
     if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) { nvlog("texel buffer: VkFormat %u is not a uniform texel format on this device", vkfmt); return -1; }
     const int st = storage && (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
     if (storage && !st) { static int said; if (said++ < 4) nvlog("texel buffer: VkFormat %u is not a STORAGE texel format — the texture reads, its writes are refused", vkfmt); }
-    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, range,
+    VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                                   NULL, b->external_handle_type };
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, external.handleTypes ? &external : NULL, 0, range,
         VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | (st ? VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT : 0), VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
     VkBuffer ab = VK_NULL_HANDLE;
     VKCK(pvkCreateBuffer(g_dev, &bci, NULL, &ab), "vkCreateBuffer(texel alias)");
     VkMemoryRequirements mr; pvkGetBufferMemoryRequirements(g_dev, ab, &mr);
     const VkDeviceSize at = (VkDeviceSize)b->moff + offset;
+    if (external.handleTypes && (at > b->alloc || mr.size > b->alloc - at)) {
+        pvkDestroyBuffer(g_dev, ab, NULL);
+        return -1;
+    }
     if (mr.alignment && at % mr.alignment) {
         nvlog("texel buffer: offset %llu is not a multiple of the texel alignment %llu — refused", (unsigned long long)at, (unsigned long long)mr.alignment);
         pvkDestroyBuffer(g_dev, ab, NULL); return -1; }
@@ -11680,6 +11785,12 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
                                        const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out)
 {
     if (nvmtl_vk_init() || !b || !b->buf || !b->mem || !w || !h) { nvlog("buffer texture: no buffer memory to alias (%ux%u)", w, h); return -1; }
+    // NVK supports HOST_ALLOCATION for buffers only. Even querying an image
+    // with this handle type reports VK_ERROR_FORMAT_NOT_SUPPORTED.
+    if (b->external_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && nvmtl_vk_vendor() == 0x10de) {
+        nvlog("buffer texture: NVK cannot alias a host allocation as a 2D image");
+        return -1;
+    }
     { uint32_t bw = 0, bh = 0, bb = 0;
       if (nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb)) { nvlog("buffer texture: VkFormat %u is block-compressed; a linear alias of it is not built", vkfmt); return -1; } }
     if (!bpp) bpp = 4;
@@ -11708,7 +11819,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
         { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, g_linmod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
             | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
-        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_PREINITIALIZED };
+        // PREINITIALIZED requires LINEAR tiling, even when the DRM modifier describes linear rows.
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, g_linmod ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED };
     /* Name every format of this texture's own size that the device will carry for this tiling and
        usage, so that a view of any of them is legal. A format that cannot be proved supported is
        left out, because naming it would fail the whole vkCreateImage, and the mask of the ones

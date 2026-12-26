@@ -33,6 +33,7 @@
 #include "nvmtl_failed_air.h"
 #include "nvmtl_env_knobs.h"
 #include "nvmtl_shared_wc.h"
+#include "nvmtl_hostpin.h"
 #include "nvmtl_app_profile.h"
 #import "nvmtl_osver_install.h"
 #include "nvmtl_os_major.h"
@@ -1152,22 +1153,53 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     }
     return nvmtl_swc_wants(on, 1, len, lo, hi);
 }
+static int64_t nvmtl_hostpin_setting(const char *key, int64_t roblox_kb, const char *what) {
+    const char *e = getenv(key);
+    const int64_t v = nvmtl_hostpin_threshold(e, getprogname(), roblox_kb);
+    if (v) nvlog("buffers: Shared buffers from %lld KB %s (%s=%s)", (long long)(v >> 10), what, key, e ? e : "unset");
+    return v;
+}
+static int64_t nvmtl_hostpin_first_bytes(void) {
+    static int64_t v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        v = nvmtl_hostpin_setting("NVMTL_SHARED_HOSTPIN_FIRST_KB", 4096, "go to driver-pinned pages first");
+    });
+    return v;
+}
+static int64_t nvmtl_hostpin_spill_bytes(void) {
+    static int64_t v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        v = nvmtl_hostpin_setting("NVMTL_SHARED_HOSTPIN_MIN_KB", 1024, "fall back to driver-pinned pages when system memory is refused");
+    });
+    return v;
+}
+static int nvmtl_shared_spill(NVMTLBuffer *b, NSUInteger len) {
+    const int64_t min = nvmtl_hostpin_spill_bytes();
+    if (min <= 0 || b->_storage != MTLStorageModeShared || (int64_t)len < min) return -1;
+    if (b->_b.buf) nvmtl_vk_buffer_destroy(&b->_b);
+    memset(&b->_b, 0, sizeof b->_b);
+    return nvmtl_vk_buffer_create_hostpin(len, &b->_b);
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
     if (nvmtl_vk_init()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    int swc = b->_storage == MTLStorageModeShared && nvmtl_shared_vram_wants(len);
+    const int64_t first = b->_storage == MTLStorageModeShared ? nvmtl_hostpin_first_bytes() : 0;
+    const int pinned = first > 0 && (int64_t)len >= first && nvmtl_vk_buffer_create_hostpin(len, &b->_b) == 0;
+    int swc = !pinned && b->_storage == MTLStorageModeShared && nvmtl_shared_vram_wants(len);
     int hv = ((b->_storage == MTLStorageModeShared) && !swc) || (b->_storage == MTLStorageModeManaged && nvmtl_managed_sysmem());
     if (b->_storage == MTLStorageModeManaged && hv) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed in system memory by NVMTL_MANAGED_SYSMEM=1", (unsigned long)len);
     }
-    if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
-        if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
-        nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
-        if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
+    if (!pinned && nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
+        if (!hv) nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
+        if ((hv || nvmtl_vk_buffer_create(len, 1, &b->_b)) && nvmtl_shared_spill(b, len)) {
+            nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
     }
     nvmtl_alloc_ok();
     if (swc && b->_b.map) swc = 0;   // VRAM refused and the buffer landed in system memory: it is the plain Shared case
@@ -1179,7 +1211,7 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
             if (s) { nvmtl_swc_free(s); free(s); }
             if (b->_shadow.buf) nvmtl_vk_buffer_destroy(&b->_shadow);
             memset(&b->_shadow, 0, sizeof b->_shadow); nvmtl_vk_buffer_destroy(&b->_b);
-            if (nvmtl_vk_buffer_create(len, 2, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
+            if (nvmtl_vk_buffer_create(len, 2, &b->_b) && nvmtl_shared_spill(b, len)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
         }
     }
     if (b->_storage == MTLStorageModeManaged && !b->_b.map && nvmtl_vk_buffer_create(len, 1, &b->_shadow)) {
@@ -1188,7 +1220,7 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
     }
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
-    nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : (b->_swc ? " VRAM working copy" : " VRAM")); return b; }
+    nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.own_map ? " driver-pinned pages" : (b->_b.map ? "" : (b->_swc ? " VRAM working copy" : " VRAM"))); return b; }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
@@ -2465,6 +2497,24 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     nvlog_every("pipeline key: %s %s spv-fnv %08x air %s%s%s pipe %p", stage, fn->_fname.UTF8String ?: "-", x, air,
           fn->_specName.length ? " fc " : "", fn->_specName.length ? fn->_specName.UTF8String : "", pipe);
 }
+static BOOL nvmtl_jbr_mask_pipeline(NVMTLFunction *vs, NVMTLFunction *fs, MTLVertexDescriptor *vd) {
+    NSString *v = vs->_fname, *f = fs->_fname;
+    if (![v hasPrefix:@"vert_txt"] || !vs->_lib || vs->_lib != fs->_lib) return NO;
+    BOOL pair = ([v isEqualToString:@"vert_txt_col"] && [f isEqualToString:@"frag_txt_col"]) ||
+                ([v isEqualToString:@"vert_txt_tp"] && [f isEqualToString:@"frag_txt_tp"]) ||
+                ([v isEqualToString:@"vert_txt_grad"] && ([f isEqualToString:@"frag_txt_grad"] ||
+                  [f isEqualToString:@"frag_txt_lin_grad"] || [f isEqualToString:@"frag_txt_rad_grad"]));
+    if (!pair || ![vs->_lib isKindOfClass:[NVMTLLibrary class]]) return NO;
+    NSDictionary *stages = ((NVMTLLibrary *)vs->_lib)->_stages;
+    if (!stages[@"frag_gmc_text"] || !stages[@"vert_txt_col"] || !stages[@"frag_txt_col"] ||
+        !stages[@"vert_txt_grad"] || !stages[@"frag_txt_rad_grad"]) return NO;
+    MTLVertexAttributeDescriptor *pos = vd.attributes[0], *uv = vd.attributes[1];
+    return vd.layouts[0].stride == 16 && vd.layouts[0].stepRate == 1 &&
+           vd.layouts[0].stepFunction == MTLVertexStepFunctionPerVertex &&
+           pos.bufferIndex == 0 && pos.offset == 0 && pos.format == MTLVertexFormatFloat2 &&
+           uv.bufferIndex == 0 && uv.offset == 8 && uv.format == MTLVertexFormatFloat2;
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
@@ -2533,6 +2583,11 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
+    if (cvk && d.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm && [vf->_fname hasPrefix:@"vert_txt_"] &&
+        !getenv("NVMTL_NO_JBR_MASK_FIX")) {
+        ps->_jbrMaskQuads = nvmtl_jbr_mask_pipeline(vf, ff, d.vertexDescriptor);
+        if (ps->_jbrMaskQuads) { static int said; if (!said++) nvlog("pipeline: Java2D mask quads %s/%s get texel-centred full tiles (NVMTL_NO_JBR_MASK_FIX=1 disables)", vf->_fname.UTF8String, ff->_fname.UTF8String); }
+    }
     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,
         blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
     if (blend.enabled || blend.write_mask != 0xf) nvlog("pipeline: blend %u rgb(%u,%u,op %u) alpha(%u,%u,op %u) vkmask %x", blend.enabled,
