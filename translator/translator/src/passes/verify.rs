@@ -42,10 +42,6 @@ impl Definitions<'_> {
         Ok((ptr.operands.first(), target))
     }
 
-    fn pointee(&self, ty: Word) -> Result<Word, String> {
-        Ok(self.pointer_parts(ty)?.1)
-    }
-
     fn require_int_type(&self, key: Word) -> Result<(), String> {
         let ty = self.ty(key)?;
         if self.get(ty)?.class.opcode != Op::TypeInt {
