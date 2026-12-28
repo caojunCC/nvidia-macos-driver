@@ -15,6 +15,7 @@
 #import <objc/message.h>
 #import <mach/mach.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1889,8 +1890,63 @@ static void nvmtl_wsk_put(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, 
     gone = nil;
     nvmtl_wsk_schedule_purge();
 }
+static bool nvmtl_is_window_server(void)
+{
+    const char *name = getprogname();
+    return name && !strcmp(name, "WindowServer");
+}
+
+// Importing an unwired surface can pin another mapping until the surface dies.
+// On small BARs leave two 16 MiB buffers for composition. WindowServer may
+// use the first, but leave the last for the display pipe's own wire request.
+// This is advisory across processes; the framebuffer enforces the hard limit.
+// Once we see a large/BAR1-free budget (> 512 MiB) or a sandbox EPERM/EACCES
+// denial, cache the negative decision so hot texture creation stops calling
+// sysctlbyname and sandboxed GPU helpers stop spamming kernel violation logs.
+static bool nvmtl_surface_needs_copy(uint64_t bytes, bool compositor)
+{
+    static _Atomic int budget_disabled = 0;
+    if (atomic_load_explicit(&budget_disabled, memory_order_relaxed)) return false;
+    uint64_t budget = 0, mapped = 0;
+    size_t size = sizeof budget;
+    if (sysctlbyname("debug.nvrmfb_vram_budget_bytes", &budget, &size, NULL, 0)) {
+        if (errno == EPERM || errno == EACCES)
+            atomic_store_explicit(&budget_disabled, 1, memory_order_relaxed);
+        return false;
+    }
+    if (size != sizeof budget || !budget) return false;
+    if (budget > (512ull << 20)) {
+        atomic_store_explicit(&budget_disabled, 1, memory_order_relaxed);
+        return false;
+    }
+    size = sizeof mapped;
+    if (sysctlbyname("debug.nvrmfb_vram_mapped_bytes", &mapped, &size, NULL, 0)) {
+        if (errno == EPERM || errno == EACCES)
+            atomic_store_explicit(&budget_disabled, 1, memory_order_relaxed);
+        return false;
+    }
+    if (size != sizeof mapped) return false;
+
+    // Match NVRMFB's 64 KiB alignment and small-BAR size classes.
+    uint64_t reserve = compositor ? (16ull << 20) : (32ull << 20);
+    // A tiny surface still pins a 512 KiB slot. Prefer copying these once
+    // they would compete with a full 1440p frame (32 such slots). Limit
+    // the extra reserve on systems with a smaller surface budget.
+    if (bytes <= (512ull << 10)) {
+        const uint64_t frame = 16ull << 20;
+        reserve += budget / 8 < frame ? budget / 8 : frame;
+    }
+    if (mapped >= budget || budget - mapped <= reserve || bytes > budget) return true;
+    uint64_t charge = (bytes + 65535) & ~65535ull;
+    if (charge <= (16ull << 20)) {
+        charge = 512ull << 10;
+        while (charge < bytes) charge <<= 1;
+    }
+    return charge > budget - mapped - reserve;
+}
+
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
-                                      uint32_t vkf, uint32_t bpp, int a8, int stex, int priv_ok)
+                                      uint32_t vkf, uint32_t bpp, int a8, int stex, int priv_ok, bool sharedBacking)
 {
     int ws_priv_new = 0;
     const int ws_mode = nvmtl_ws_private_mode();
@@ -1899,9 +1955,14 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         ws_priv_new = 1;
     if (!ws_priv_new && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
         size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
-        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
+        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0 && row <= SIZE_MAX / h) {
+            // A second wrapper must keep seeing writes through the first one.
+            // The family wires the entire IOSurface, even for a smaller view.
+            const size_t allocation = MAX(row * h, IOSurfaceGetAllocSize(surf));
+            const bool copy = !sharedBacking && nvmtl_surface_needs_copy(allocation, nvmtl_is_window_server()) &&
+                !nvmtl_vram_tag_current(surf, 0, IOSurfaceGetSeed(surf));
             nvk_buffer vb;
-            if (!nvmtl_ic_get(surf, row * h, &vb)) {
+            if (!copy && !nvmtl_ic_get(surf, row * h, &vb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
@@ -1941,9 +2002,7 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     // non-storage surface would forbid its optimal-tiled storage twin below
     // (ImageIO's RGBA16Unorm outputs), silently sending those writes to a dummy.
     if (usage == MTLTextureUsageUnknown) return usage;
-    static int ws = -1;
-    if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
-    if (!fbo && !ws) {
+    if (!fbo && !nvmtl_is_window_server()) {
         usage |= MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         if (storage) usage |= MTLTextureUsageShaderWrite;
     }
@@ -1998,7 +2057,8 @@ static char nvmtl_surface_cache_key;
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, priv_ok)) {
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, priv_ok,
+                                   backing && backing->_vramOn)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
@@ -2007,9 +2067,9 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) {
+    if (key) {
         [cache setObject:t forKey:key];
-        if (surf && priv_ok)
+        if (!t->_vramOn && surf && priv_ok)
             nvmtl_wsk_put(t, surf, plane, w, h, d.pixelFormat, t->_ropt, t->_fbo, (uint64_t)w * (uint64_t)h * (uint64_t)(bpp ? bpp : 4));
     }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",

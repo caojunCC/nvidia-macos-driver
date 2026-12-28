@@ -15,6 +15,14 @@
 // never sets it leaves the 8-bit layout, which is what every accelerator assumed before.
 #define NVRM_VRAM_SCANOUT_30BIT 0x1u
 
+// nvAllocVram only. Old peers ignore the request and leave SMALL_BAR clear.
+#define NVRM_VRAM_OPTIONAL_IMPORT 0x2u
+#define NVRM_VRAM_SMALL_BAR 0x4u
+// Reply only: the optional import exceeded the small-BAR byte budget.
+#define NVRM_VRAM_IMPORT_FULL 0x8u
+// Reply only: allocation resides in device VRAM with no permanent BAR1 mapping (kva == NULL, phys == 0).
+#define NVRM_VRAM_UNMAPPED_BAR1 0x10u
+
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 
 struct NVRMVramRequest {

@@ -17,6 +17,7 @@ BAD = re.compile(r"stringWithFormat|NSString\s+stringWith|\[NSNumber|@\(|\[NSMut
 LAZY = re.compile(r"if\s*\(\s*!\s*[_\w>-]+\s*\)\s*[_\w>-]+\s*=\s*\[\s*NSMutable\w+\s+new\s*\]")
 
 def body(src, sig):
+    src = src.replace("(__unsafe_unretained id<MTLTexture>)", "(id<MTLTexture>)")
     i = src.find("- (void)" + sig)
     if i < 0: return None
     j = src.index("{", i); depth = 0

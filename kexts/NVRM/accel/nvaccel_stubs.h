@@ -94,11 +94,15 @@ public:
     unsigned long long fPhys     = 0;
     unsigned long long fBytes    = 0;
     bool fScanout = false;
+    bool fOptionalImport = false;
+    bool fReleaseOnUnwire = false;
+    bool fUnmappedBar1 = false;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
-    void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
+    bool fParkUnmappedBar1 = false;
+    void releaseVram(void *handle, void *kva, unsigned long long phys, unsigned long long bytes, unsigned long long cookie);
     void releaseParked();
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE;

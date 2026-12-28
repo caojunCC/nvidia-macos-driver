@@ -11770,6 +11770,13 @@ int nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, nv
     return 0;
 }
 
+int nvmtl_vk_host_buffer_requires_image_copy(const nvk_buffer *buffer)
+{
+    // NVK supports imported host allocations for buffers only.
+    return buffer->external_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT &&
+           nvmtl_vk_vendor() == 0x10de;
+}
+
 static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                        const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out);
 int nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
@@ -11787,7 +11794,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     if (nvmtl_vk_init() || !b || !b->buf || !b->mem || !w || !h) { nvlog("buffer texture: no buffer memory to alias (%ux%u)", w, h); return -1; }
     // NVK supports HOST_ALLOCATION for buffers only. Even querying an image
     // with this handle type reports VK_ERROR_FORMAT_NOT_SUPPORTED.
-    if (b->external_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT && nvmtl_vk_vendor() == 0x10de) {
+    if (nvmtl_vk_host_buffer_requires_image_copy(b)) {
         nvlog("buffer texture: NVK cannot alias a host allocation as a 2D image");
         return -1;
     }

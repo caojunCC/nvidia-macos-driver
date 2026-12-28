@@ -9,9 +9,9 @@ SRC = (ROOT / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text()
 
 def problems(src):
     out = []
-    start = src.find("REFUSED (#%d) — BAR1 budget spent")
+    start = src.find("REFUSED (#%d) — %s budget spent")
     f = src[max(0, start - 600):]
-    budget = f.find("REFUSED (#%d) — BAR1 budget spent")
+    budget = f.find("REFUSED (#%d) — %s budget spent")
     frag = f.find("FRAGMENTED (free bytes exist, no hole fits)")
     if budget < 0 or frag < 0:
         return ["the refusal paths of nvAllocVram were not found"]

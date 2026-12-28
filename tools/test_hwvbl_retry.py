@@ -27,6 +27,18 @@ def body_of(signature):
     return source[start:i]
 
 
+# A previously latched flip survives power transitions. It must not be
+# sufficient to register a callback on an inactive head or invalid timing.
+fire = body_of('void NVRMNVDAFramebuffer::vblFire(')
+mode_check = fire[fire.index('if (me->fPowerOn'):fire.index('else me->fModeSetTicks = 0;')]
+for field in ('!me->fHeadSlept', 'me->fModeSet', '!me->fConsoleAperture',
+              'timings.pixelClockHz', 'timings.hTotal', 'timings.vTotal'):
+    assert field in mode_check, field
+assert 'me->fModeSetTicks > 0 &&' in fire.split('(sFlipLatched')[0]
+start = body_of('bool NVRMNVDAFramebuffer::start(')
+assert start.index('if (!explicitVbl)') < start.index('== 0x1e07') < start.index('if (hwvblArg) fHwVblCall')
+
+
 # switchMode keeps fModeSet set, so the tick reset above never fires on a resolution or refresh change
 assert 'fHwVblTries = 0;' in body_of('IOReturn NVRMNVDAFramebuffer::switchMode('), 'a mode switch does not start the tries over'
 assert 'fHwVblTries = 0;' in body_of('bool NVRMNVDAFramebuffer::applyMode()'), 'a mode set does not start the tries over'

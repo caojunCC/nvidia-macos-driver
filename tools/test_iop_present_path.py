@@ -57,7 +57,8 @@ struct IOService : OSObject {
     bool metaCast(const char *) { return true; }
 };
 struct IOSurface : OSObject { unsigned id = 0; unsigned getSurfaceID() const { return id; } };
-static bool nvSurfWaitReady(unsigned) { return true; }
+static unsigned timedOutId;
+static bool nvSurfWaitReady(unsigned id) { return id != timedOutId; }
 static const unsigned kNvMaxFB = 5;
 static IOSurface *gIopFlipFront[kNvMaxFB], *gIopFlipPrev[kNvMaxFB];
 static bool gIopFlipped[kNvMaxFB];
@@ -134,6 +135,17 @@ int main() {
     assert(nvAccelIopAsyncStart(&otherPipe, &fb, 0, &C, &f));
     assert(gIopAs[0].next == nullptr && gCntIopAsyncDrop == drops + 1 && C.rc == 1 && "another pipe's frame rode this head's queue");
     runWorker();
+    // A timed-out render is never submitted. The queued frame must still run.
+    const int callsBefore = fb.calls, signalsBefore = gSignals;
+    const SInt64 lateBefore = gCntIopLate;
+    timedOutId = E.id;
+    assert(nvAccelIopAsyncStart(&pipe, &fb, 0, &E, &f));
+    assert(nvAccelIopAsyncStart(&pipe, &fb, 0, &C, &f));
+    runWorker();
+    assert(fb.calls == callsBefore + 1 && gIopFlipFront[0] == &C);
+    assert(E.rc == 1 && gSignals == signalsBefore + 2 && !nvAccelIopAsyncBusy(&pipe));
+    assert(gCntIopLate == lateBefore + 1 && gCntIopAsyncRefused == 0);
+    timedOutId = 0;
     // HOME: busy keeps the head marked flipped (the next copied frame tries again); success or a refusal clears it.
     gIopFlipped[0] = true; fb.answer = kIOReturnBusy; nvAccelIopHome(&fb, 0);
     assert(gIopFlipped[0] && "HOME answered busy was not submitted; clearing the flag strands every later copied frame offscreen");

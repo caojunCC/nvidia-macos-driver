@@ -325,9 +325,12 @@ static void nvmtl_cache_io(dispatch_block_t work) {
     dispatch_async(nvmtl_cache_io_queue(), work);
 }
 // The touch only keeps the trimmer's age order, so once per file per process is enough; memo hits would otherwise
-// queue a block on every lookup.
+// queue a block on every lookup. Sandboxed daemons (e.g. iconservicesagent) can read and create cache entries while
+// file-write-times is denied; disable touching for the process once EPERM/EACCES is seen to avoid kernel violation spam.
 static void nvmtl_cache_touch(NSString *path) {
     if (!path) return;
+    static _Atomic int touch_denied = 0;
+    if (atomic_load_explicit(&touch_denied, memory_order_relaxed)) return;
     static NSMutableSet<NSString *> *touched; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     NSString *p = [path copy];
     os_unfair_lock_lock(&lock);
@@ -335,7 +338,11 @@ static void nvmtl_cache_touch(NSString *path) {
     const BOOL first = ![touched containsObject:p];
     if (first) [touched addObject:p];
     os_unfair_lock_unlock(&lock);
-    if (first) nvmtl_cache_io(^{ utimes(p.fileSystemRepresentation, NULL); });
+    if (first) nvmtl_cache_io(^{
+        if (atomic_load_explicit(&touch_denied, memory_order_relaxed)) return;
+        if (utimes(p.fileSystemRepresentation, NULL) != 0 && (errno == EPERM || errno == EACCES))
+            atomic_store_explicit(&touch_denied, 1, memory_order_relaxed);
+    });
 }
 // One line after the first 500 function-constant lookups and every 2000 after: a boot log then shows whether the
 // process (WindowServer above all) is translating or reading. Disk hits are the hits the memo did not serve.

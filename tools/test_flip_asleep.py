@@ -7,7 +7,11 @@ mapping is lifted from nvrm-accel.cpp and run with the framebuffer's answers. Co
 import pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text(); fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
-assert fb.count('(fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady') == 2
+assert fb.count('asleep ? kIOReturnNotReady') == 2
+flip = fb.split('bool NVRMNVDAFramebuffer::flipToMemory(')[1].split('\n}')[0]
+assert (flip.index('NVRMDisplayGate gate') < flip.index('asleep = fHeadSlept || !rmGpuReady()')
+        < flip.index('if (asleep ||') < flip.index('gAllocations.size('))
+assert flip.split('if (asleep ||')[1].split('\n')[0].endswith('return false;')
 assert 'outcome == kNvFlipAsleep' in acc and 'nvAccelFlipOutcome(rr) == kNvFlipAsleep) return true' in acc
 a = acc.index('enum { kNvFlipShown'); b = acc.index('static bool nvAccelIopAsyncBusy', a)
 fixture = r'''

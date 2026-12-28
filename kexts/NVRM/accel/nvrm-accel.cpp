@@ -129,6 +129,7 @@ static bool nvAccelLogGate(uint32_t *dropped)
     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return nvLogRateAllow(&gLogRate, ns / 1000000ULL, 200, dropped) != 0;
 }
+static volatile SInt64 gCntImportSkipped;
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
 static void nvaccelInstallSysctl(void);
@@ -270,6 +271,32 @@ struct NVAccelStartScope {   // releases the start gate on every way out of star
     bool multi; bool started;
     ~NVAccelStartScope();
 };
+// Optional imports run under the accelerator family lock. Releases may
+// arrive independently, so an atomic generation invalidates the hint.
+// Never extend the deadline on a cache hit.
+struct NVImportBudget {
+    uint64_t generation = 0;
+    uint64_t refusedGeneration = 0;
+    uint64_t refusedBytes = 0;
+    uint64_t refusedAt = 0;
+
+    void released() { __atomic_fetch_add(&generation, 1, __ATOMIC_RELAXED); }
+    uint64_t current() const { return __atomic_load_n(&generation, __ATOMIC_RELAXED); }
+
+    void refused(uint64_t bytes, uint64_t before) {
+        refusedBytes = bytes;
+        refusedGeneration = before;
+        refusedAt = mach_absolute_time();
+    }
+
+    bool skip(uint64_t bytes) const {
+        if (!refusedBytes || bytes < refusedBytes || current() != refusedGeneration) return false;
+        uint64_t elapsed = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - refusedAt, &elapsed);
+        return elapsed < 100000000ull;
+    }
+};
+
 class NVAccel : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(NVAccel)
     NM_TAHOE_FWD(NVAccel)
@@ -718,6 +745,7 @@ public:
         if (after > before) { onCountGrewLocked(); return true; }
         return false;
     }
+    NVImportBudget fImportBudget;
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
         if (!fFB) return kIOReturnNotAttached;
@@ -725,7 +753,9 @@ public:
         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
         const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
         if (!fn) return kIOReturnNoMemory;
-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+        const IOReturn result = fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+        if (!alloc && result == kIOReturnSuccess) fImportBudget.released();
+        return result;
     }
     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
         if (!fb) fb = fFB;
@@ -1245,8 +1275,16 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
                  "(sysctl debug.nvaccelfb=4 opens it)"); }
         return nullptr;
     }
-    if (fApDesc) return fApDesc;
     NVVidMemory *m = nvres_vidmem(this);
+    // A resource may have changed backing since the last aperture query.
+    IOByteCount segmentLength = 0;
+    if (fApDesc && (!m || m->fUnmappedBar1 || !m->fPhys ||
+                    fApDesc->getLength() != m->fBytes ||
+                    fApDesc->getPhysicalSegment(0, &segmentLength, kIOMemoryMapperNone) != m->fPhys)) {
+        fApDesc->release();
+        fApDesc = nullptr;
+    }
+    if (fApDesc) return fApDesc;
     if (!m || !m->fPhys || !m->fBytes) {
         if (fApLogged < 8) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
@@ -1297,7 +1335,8 @@ bool NVVidMemory::allocPhysical()
     if (fParkHandle) {
         if (fParkBytes >= want) {
             fRmHandle = fParkHandle; fKva = fParkKva; fPhys = fParkPhys; fBytes = fParkBytes; fAllocationCookie = fParkCookie;
-            fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
+            fUnmappedBar1 = fParkUnmappedBar1;
+            fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0; fParkUnmappedBar1 = false;
             *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
             OSAddAtomic64(1, &gCntVmUnparked);
             return true;
@@ -1309,8 +1348,16 @@ bool NVVidMemory::allocPhysical()
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     r.size    = want;
+    if (fOptionalImport) r.flags |= NVRM_VRAM_OPTIONAL_IMPORT;
+    const uint64_t before = fOptionalImport ? owner->fImportBudget.current() : 0;
     IOReturn ret = owner->askFramebufferForVram(&r, true);
-    if (ret != kIOReturnSuccess || !r.handle || !r.phys) {
+    if (fOptionalImport && ret != kIOReturnSuccess && (r.flags & NVRM_VRAM_IMPORT_FULL))
+        owner->fImportBudget.refused(want, before);
+    const bool unmappedBar1 = (r.flags & NVRM_VRAM_UNMAPPED_BAR1) != 0;
+    const bool addressValid = unmappedBar1 ? (!r.phys && !r.kva) : (r.phys && r.kva);
+    if (ret != kIOReturnSuccess || !r.handle || !r.allocationCookie || r.actualSize < want || !addressValid) {
+        if (ret == kIOReturnSuccess && r.handle)
+            owner->askFramebufferForVram(&r, false);
         // A full BAR1 window refuses every frame (~100/s on a 256 MB BAR1, a third of everything the machine logs:
         // #387). Same throttle as the framebuffer's nvAllocVram: the first eight, then every 256th with the count;
         // debug.nvaccel_vm_refused keeps the exact total.
@@ -1327,10 +1374,14 @@ bool NVVidMemory::allocPhysical()
         return false;
     }
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
+    fUnmappedBar1 = unmappedBar1;
+    // A successful export below pins this allocation across unwires. Until
+    // then no plugin holds a mapping that needs to survive deallocPhysical.
+    fReleaseOnUnwire = ((r.flags & NVRM_VRAM_SMALL_BAR) != 0) || unmappedBar1;
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
-    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
-         this, fBytes, fPhys, fKva, r.mappedTotal);
+    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM%s -- phys 0x%llx kva %p [VRAM %llu]",
+         this, fBytes, fUnmappedBar1 ? " (BAR1-free)" : "", fPhys, fKva, r.mappedTotal);
     return true;
 }
 
@@ -1349,39 +1400,40 @@ void NVVidMemory::deallocPhysical()
     // display and every copy-back read new, never-written VRAM: black frames, and windows black until a drag made
     // WindowServer import the surface again. Parked instead, this VRAM is what the next allocPhysical hands back, so the
     // surface keeps the memory the plugin draws into. It is released when the resource goes away or outgrows it.
-    if (gVmSticky) {
+    if (gVmSticky && !fReleaseOnUnwire) {
         releaseParked();
         fParkHandle = fRmHandle; fParkKva = fKva; fParkPhys = fPhys; fParkBytes = fBytes; fParkCookie = fAllocationCookie;
+        fParkUnmappedBar1 = fUnmappedBar1;
         OSAddAtomic64(1, &gCntVmParked);
     } else {
-        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
+        releaseVram(fRmHandle, fKva, fPhys, fBytes, fAllocationCookie);
     }
-    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fUnmappedBar1 = false;
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = 0;
 }
 
-void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie)
+void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long phys, unsigned long long bytes, unsigned long long cookie)
 {
     struct NVRMVramRequest r;
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
-    r.handle = handle; r.kva = kva; r.actualSize = bytes; r.allocationCookie = cookie;
+    r.handle = handle; r.kva = kva; r.phys = phys; r.actualSize = bytes; r.allocationCookie = cookie;
     if (NVAccel *owner = NVAccel::resolve(fAccel)) owner->askFramebufferForVram(&r, false);
 }
 
 void NVVidMemory::releaseParked()
 {
     if (!fParkHandle) return;
-    releaseVram(fParkHandle, fParkKva, fParkBytes, fParkCookie);
-    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
+    releaseVram(fParkHandle, fParkKva, fParkPhys, fParkBytes, fParkCookie);
+    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0; fParkUnmappedBar1 = false;
     OSAddAtomic64(1, &gCntVmParkReleased);
 }
 
 void NVVidMemory::free()
 {
     if (fRmHandle && !fScanout) {
-        releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
-        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+        releaseVram(fRmHandle, fKva, fPhys, fBytes, fAllocationCookie);
+        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fUnmappedBar1 = false;
     }
     releaseParked();
     IOAccelVidMemory::free();
@@ -1544,7 +1596,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        if (!nvSurfWaitReady(s->getSurfaceID())) return kIOReturnSuccess;
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         from10 = (fmt == NV_IOP_FMT_L10R);   // nv_iop_pixel.h: narrowed to the 8-bit scanout (or swapped into a 30-bit one) while copying
@@ -1671,6 +1723,7 @@ NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhy
 NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
+NVACCEL_CNT(nvaccel_import_skipped,   gCntImportSkipped,  "optional wires skipped after a BAR1 budget refusal");
 NVACCEL_CNT(nvaccel_vm_refused,       gCntVmRefused,      "allocPhysical refused by the framebuffer");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmSticky, 0, "1 = a surface keeps its VRAM across the family's dealloc/alloc (the memory the plugin draws into)");
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
@@ -1759,8 +1812,8 @@ static int    gIopAsync = 1;
 static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
-static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
-struct NVSurfPending { unsigned int id; unsigned int seq; };
+static const unsigned kSurfGpuWaitMs = 100;   // bounded wait; presentation keeps the previous frame on timeout
+struct NVSurfPending { unsigned int id; unsigned int seq; bool timedOut; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
@@ -1782,7 +1835,7 @@ static void nvSurfMark(unsigned int id, bool pending)
     }
     if (pending) {
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
-        gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        gSurfPend[slot] = { id, ++gSurfPendSeq, false };
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
         IOLockWakeup(l, gSurfPend, false);
@@ -1797,12 +1850,20 @@ static bool nvSurfWaitReady(unsigned int id)
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
+    unsigned firstSeq = 0;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        // Timeout is not completion. Other readers must also skip this write
+        // until the producer clears it. A newer mark gets its own wait budget.
+        if (!waited) firstSeq = gSurfPend[i].seq;
+        if (gSurfPend[i].timedOut || mach_absolute_time() >= deadline) {
+            if (firstSeq == gSurfPend[i].seq) gSurfPend[i].timedOut = true;
+            ready = false;
+            break;
+        }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -1849,7 +1910,7 @@ NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asy
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
 static SInt64 gCntIopLate;
-NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
+NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel after a busy flip or render timeout");
 static int gCrcHead = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_crc_head, CTLFLAG_RW | CTLFLAG_LOCKED, &gCrcHead, 0, "b85k-crc: which head debug.nvaccel_crc reads");
 static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS;
@@ -1869,6 +1930,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_import_skipped);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sticky);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_parked);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_unparked);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_park_released);
@@ -2124,8 +2186,10 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + kNvResValid);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     if (vm->fScanout || r[kNvResType] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want || (!vm->fParkUnmappedBar1 && (!vm->fParkPhys || !vm->fParkKva)))
         return true;  // Preserve the original refusal and CPU-copy fallback.
+    const bool unmapped = vm->fParkUnmappedBar1;
+    if (!vm->fParkCookie || (unmapped && (vm->fParkPhys || vm->fParkKva))) return false;
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;
     const unsigned long long bytes = vm->fParkBytes, phys = vm->fParkPhys, cookie = vm->fParkCookie;
@@ -2133,7 +2197,8 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     // it does not page CPU pixels in. The size check above selects allocPhysical's
     // retained-allocation branch, which moves the existing backing without copying.
     _ZN16IOAccelVidMemory4wireEv(vm);
-    return vm->fRmHandle == handle && vm->fKva == mapping && vm->fPhys == phys &&
+    return vm->fUnmappedBar1 == unmapped && vm->fRmHandle == handle &&
+        vm->fKva == mapping && vm->fPhys == phys &&
         vm->fBytes == bytes && vm->fAllocationCookie == cookie && !vm->fParkHandle;
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
@@ -2142,7 +2207,9 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 // the window server's account (or root).
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
-    if (!gSurfGpuOn) return NVRM_SS_OFF;
+    // A producer already holding a mark must still be able to release it
+    // if the switch is disabled before its command buffer completes.
+    if (!gSurfGpuOn && (!p->surfaceID || (p->plane & 1u))) return NVRM_SS_OFF;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer") || !nvrm_uid_privileged((uint32_t)kauth_getuid())) return NVRM_SS_OFF;
@@ -2196,7 +2263,18 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
         ((OSObject *)surf)->release();
         return kIOReturnSuccess;
     }
-    if (vm && !vm->fRmHandle && !vm->fScanout) _ZN16IOAccelVidMemory4wireEv(vm);
+    if (vm && !vm->fRmHandle && !vm->fScanout) {
+        // A parked backing can be restored without a new BAR1 allocation.
+        // Keep this check out of the family's mandatory display wire path.
+        const uint64_t want = *(const volatile uint64_t *)((const unsigned char *)vm + 0x40);
+        if (!vm->fParkHandle && a->fImportBudget.skip(want)) {
+            OSAddAtomic64(1, &gCntImportSkipped);
+        } else {
+            vm->fOptionalImport = true;
+            _ZN16IOAccelVidMemory4wireEv(vm);
+            vm->fOptionalImport = false;
+        }
+    }
     if (!cache || !res) p->status = NVRM_SS_NO_CACHE;
     else if (!vm || !vm->fRmHandle || !vm->fBytes) p->status = NVRM_SS_NO_VRAM;
     else if (p->size > vm->fBytes) p->status = NVRM_SS_TOO_SMALL;
@@ -2209,6 +2287,7 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
         if (nvrm && sym && nvrm->callPlatformFunction(sym, false, &g, nullptr, nullptr, nullptr) == kIOReturnSuccess) {}
         if (sym) sym->release();
         p->status = g.status; p->hSrcClient = g.hClient; p->hSrcMemory = g.hObject; p->size = vm->fBytes;
+        if (g.status == 0) vm->fReleaseOnUnwire = false;
     }
     if (p->status == 0) gNVSVOk++; else gNVSVRefused++;
     if (gNVSVOk + gNVSVRefused <= 8 || ((gNVSVOk + gNVSVRefused) & 1023) == 0)
@@ -2282,12 +2361,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel;
     {   const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
         NVAccel *a = NVAccel::resolve(fAccel);
+        bool ready;
         if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease()) {
             const uint64_t t0 = mach_absolute_time();
             retain(); holdRes.o = this;
             a->retain(); holdAccel.o = a;
             nvFamUnlock(a);
-            nvSurfWaitReady(sid);
+            ready = nvSurfWaitReady(sid);
             nvFamLock(a, false);
             uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
             if ((int)(ns / 1000) > gPoUnlockedMaxUs) gPoUnlockedMaxUs = (int)(ns / 1000);
@@ -2299,7 +2379,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
         } else {
             if (gPoUnlocked && a && nvSurfIsPending(sid)) OSAddAtomic64(1, &gCntPoNotOwner);
-            nvSurfWaitReady(sid);
+            ready = nvSurfWaitReady(sid);
+        }
+        if (!ready || _ZNK9IOSurface12getSurfaceIDEv(surf) != sid || nvSurfIsPending(sid)) {
+            // Leave the VRAM copy current for a retry after the writer completes.
+            gNVSVPageoffFail++;
+            if (out) *out = false;
+            return;
         }
     }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
@@ -2311,6 +2397,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     }
     bool mayUnwire = true;
     unsigned long long len = md->getLength();
+    // An incomplete copy must never mark the entire IOSurface current.
+    if (vm->fUnmappedBar1 && (!len || len > vm->fBytes)) {
+        md->complete(kIODirectionNone);
+        gNVSVPageoffFail++;
+        if (out) *out = false;
+        return;
+    }
     if (len > vm->fBytes) len = vm->fBytes;
     unsigned long long pages = (len + 4095) >> 12;
     bool ok = false; unsigned st = NVRM_SS_OFF; unsigned long long usec = 0, cpuUs = 0;
@@ -2481,10 +2574,14 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
-    IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
-    if (sym) sym->release();
+    // A timed-out render cannot be scanned out. Use the busy path so the
+    // worker still releases the surface, signals once and drains its queue.
+    IOReturn rr = kIOReturnBusy;
+    if (nvSurfWaitReady(s->getSurfaceID())) {
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
+        rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        if (sym) sym->release();
+    }
     const int outcome = nvAccelFlipOutcome(rr);
     if (outcome == kNvFlipShown) {
         gIopAsyncRefuseRun = 0;
@@ -2609,7 +2706,10 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
+    if (!nvSurfWaitReady(s->getSurfaceID())) {
+        OSAddAtomic64(1, &gCntIopLate);
+        return true;
+    }
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -2795,7 +2895,11 @@ struct NVHyDmaCtx {
     NVDisplayPipe *pipe; IOService *fb; IOSurface *s; const OSSymbol *sym; NVResource *res; NVVidMemory *vm; NVRMRmHandles h;
     NMHybridReq q; unsigned long long len; unsigned id; void *cache; NVAccel *accel;
 };
-static int hyDmaRender(void *c) { NVHyDmaCtx *x = (NVHyDmaCtx *)c; nvSurfWaitReady(x->id); return 0; }
+static int hyDmaRender(void *c)
+{
+    NVHyDmaCtx *x = (NVHyDmaCtx *)c;
+    return nvSurfWaitReady(x->id) ? 0 : -1;
+}
 static int hyDmaLockLookup(void *c)
 {
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
@@ -2875,6 +2979,7 @@ static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     struct nmh_dma_ops ops = { &x, hyDmaRender, hyDmaLockLookup, hyDmaUnlock, hyDmaAcquire, hyDmaCopy, hyDmaPresent, hyDmaAbort, hyDmaQuarantine };
     const int rc = nmh_dma_frame(&ops);
     x.sym->release();
+    if (rc == NMH_DMA_RENDER) return true;   // no fallback copy of unfinished pixels
     const bool done = rc == NMH_DMA_DONE;
     if (!done && rc != NMH_DMA_NOT_ELIGIBLE && gHyFailLogs < 8) { gHyFailLogs++; ALOG("hybrid: fallback to copy: copy-engine frame not shown (step result %d)", rc); }
     if (done) {
@@ -2974,7 +3079,7 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
     if (slot < 0 || slot >= NMH_SLOTS) HYFAIL(NMH_E_BUSY);
     if (q.evictedId) for (int i = 0; i < NMH_SLOTS; i++) if (gHyMd[head][i] && gHyMdId[head][i] == q.evictedId) nvAccelHybridRelease(head, i);
     // the surface's pixels must be final: the GPU done with them, and in system memory where the other GPU reads them
-    nvSurfWaitReady(id);
+    if (!nvSurfWaitReady(id)) return true;
     const unsigned long long len = (unsigned long long)q.pitch * q.height;
     // zero copy: the frame stays in the NVIDIA GPU's memory and the table entries point at its BAR1 window. The GPU's memory is the newest
     // copy, so there is nothing to page out or flush; a frame that does not fit the window or sits off a page boundary takes the paths below.

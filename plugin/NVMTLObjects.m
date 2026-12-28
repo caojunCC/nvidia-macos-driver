@@ -1062,24 +1062,38 @@ static BOOL nvmtl_mips_after_copy(MTLPixelFormat f) {
 @dynamic sparseBufferTier;
 - (IOSurfaceRef)iosurface { return NULL; }
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
-    id<MTLTexture> t = [self newTextureWithDescriptor:d offset:offset bytesPerRow:bpr];
-    if (t || !d) return t;
+    if (!d) return nil;
+    if (d.textureType != MTLTextureType2D || !nvmtl_vk_host_buffer_requires_image_copy(&_b)) {
+        id<MTLTexture> view = [self newTextureWithDescriptor:d offset:offset bytesPerRow:bpr];
+        if (view) return view;
+    }
     void *base = [self contents];
-    if (!base || d.textureType != MTLTextureType2D || offset + bpr * d.height > _b.size) {
-        nvlog("newTiledTextureWithDescriptor: %lux%lu bpr %lu off %lu: no linear view and no CPU copy (buffer %lu B) -> nil",
+    if (!base || d.textureType != MTLTextureType2D || !bpr || offset >= _b.size ||
+        !d.width || !d.height || d.width > UINT32_MAX || d.height > UINT32_MAX) {
+        nvlog("newTiledTextureWithDescriptor: FAILED %lux%lu bpr %lu off %lu: no linear view and no CPU copy (buffer %lu B) -> nil",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr, (unsigned long)offset, (unsigned long)_b.size);
         return nil; }
     MTLTextureDescriptor *cd = [d copy]; cd.storageMode = MTLStorageModeShared;
     id<MTLTexture> c = [[self device] newTextureWithDescriptor:cd];
-    if (c) [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
+    if (!c) return nil;
+    // Tiles share the framebuffer stride. The last row ends at the tile's
+    // right edge, even when there is no trailing padding in the buffer.
+    NVMTLTexture *copy = (NVMTLTexture *)c;
+    const nvk_image *image = [copy nvi];
+    const size_t columns = (d.width - 1) / (image->bw ?: 1) + 1;
+    const size_t rows = (d.height - 1) / (image->bh ?: 1) + 1;
+    const size_t rowBytes = copy->_y422 ? nvmtl_y422_row_bytes((uint32_t)d.width) : columns * (image->bpp ?: 4);
+    const size_t available = _b.size - offset;
+    if (rowBytes > bpr || rowBytes > available || rows - 1 > (available - rowBytes) / bpr) {
+        nvlog("newTiledTextureWithDescriptor: REFUSED tile outside source buffer (%zu rows, %zu bytes per row)", rows, rowBytes);
+        return nil;
+    }
+    [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
     // The buffer holds level 0 only. replaceRegion fills the smaller levels for 8-bit formats (nvmtl_mip_autofill); the wider
     // ones are made here, or a minified draw samples empty levels: WindowServer wraps app icons as mipmapped RGBA16Float.
-    if (c && d.mipmapLevelCount > 1 && nvmtl_mips_after_copy(d.pixelFormat)) {
-        NVMTLTexture *t = (NVMTLTexture *)c;
-        if (nvmtl_vk_image_gen_mipmaps(t->_q, [t nvi])) nvlog("newTiledTextureWithDescriptor: mip levels of the %lux%lu copy FAILED", (unsigned long)d.width, (unsigned long)d.height);
+    if (d.mipmapLevelCount > 1 && nvmtl_mips_after_copy(d.pixelFormat)) {
+        if (nvmtl_vk_image_gen_mipmaps(copy->_q, [copy nvi])) nvlog("newTiledTextureWithDescriptor: mip levels of the %lux%lu copy FAILED", (unsigned long)d.width, (unsigned long)d.height);
     }
-    { static int said; if (!said++) nvlog("newTiledTextureWithDescriptor: linear view refused -> copied texture (%lux%lu bpr %lu; said once)",
-                                          (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
     return c;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
@@ -1509,10 +1523,41 @@ unsigned long long nvmtl_tex_objs_live(void) {
     return made > gone ? made - gone : 0;
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
+
+// WindowServer's tiled compositor can pass a stale texture address during
+// startup. Treat the argument as an integer until a weak lookup has taken
+// a strong reference. Never send a retain or class query to the raw address.
+static os_unfair_lock nvmtl_ws_texture_lock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable *nvmtl_ws_textures;
+
+static NVMTLTexture *nvmtl_fragment_texture(const void *address)
+{
+    if (!address) return nil;
+    if (!nvmtl_is_window_server()) return (__bridge NVMTLTexture *)address;
+    os_unfair_lock_lock(&nvmtl_ws_texture_lock);
+    NVMTLTexture *texture = [nvmtl_ws_textures objectForKey:(__bridge id)address];
+    os_unfair_lock_unlock(&nvmtl_ws_texture_lock);
+    return texture;
+}
+
 // Synthesize the public getter directly. At -O1 an ARC forwarding method
 // can autorelease each returned buffer into the caller's long-lived pool.
 @implementation NVMTLTexture
 @synthesize buffer = _backBuf;
+- (instancetype)init {
+    self = [super init];
+    if (self && nvmtl_is_window_server()) {
+        os_unfair_lock_lock(&nvmtl_ws_texture_lock);
+        if (!nvmtl_ws_textures) {
+            nvmtl_ws_textures = [[NSMapTable alloc]
+                initWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsIntegerPersonality
+                valueOptions:NSPointerFunctionsWeakMemory capacity:0];
+        }
+        [nvmtl_ws_textures setObject:self forKey:self];
+        os_unfair_lock_unlock(&nvmtl_ws_texture_lock);
+    }
+    return self;
+}
 // sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
 - (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
 - (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? (NSUInteger)si->tail_size : 0; }
@@ -1572,6 +1617,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    if (nvmtl_is_window_server()) {
+        os_unfair_lock_lock(&nvmtl_ws_texture_lock);
+        [nvmtl_ws_textures removeObjectForKey:self];
+        os_unfair_lock_unlock(&nvmtl_ws_texture_lock);
+    }
     // the heap slot goes back to the dummies BEFORE any view or buffer view it names is destroyed, so no slot ever
     // holds the index of a dead view (NVK reissues a destroyed view's descriptor index to the next view created)
     if (_resid) nvmtl_resid_texture_gone(_resid);
@@ -4793,8 +4843,8 @@ static void nvmtl_center_jbr_full_tiles(uint8_t *dst, size_t len) {
     nvtrace("VERTEX SAMPLER[%lu] pixel=%d bound=%d",(unsigned long)i,ns && ns->_pixelState!=nil,ns!=nil);
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    NVMTLTexture *nt = (NVMTLTexture *)t;
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)i {
+    NVMTLTexture *nt = nvmtl_fragment_texture((__bridge const void *)t);
     if (!nt) {
         nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL);
         nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL);

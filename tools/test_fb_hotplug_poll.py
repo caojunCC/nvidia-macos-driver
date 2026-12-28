@@ -14,3 +14,49 @@ with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d); (d/'t.cpp').write_text(fixture)
     subprocess.run(['clang++','-std=c++17','-Wall','-Werror',f'-I{root}/kexts/NVRMFB/fb',str(d/'t.cpp'),'-o',str(d/'t')],check=True)
     subprocess.run([str(d/'t')],check=True)
+
+# Exercise the timer callback with a disconnected head and a missed reconnect.
+start = src.index('void NVRMNVDAFramebuffer::hotplugPollFire(')
+end = src.index('\n}', start) + 2
+assert 'if (nnotify && gHotplugPoll && !gHotplugPollSec)' in src
+fixture = r'''
+#include <cassert>
+#include <cstdint>
+using thread_call_param_t = void *;
+struct NVRMDisplayGate { bool valid() { return true; } };
+static unsigned kicks, delay, gHotplugPollSec;
+static bool ready = true;
+static int kSecondScale = 1, gHotplugPoll = 1;
+static void hotplugKick() { ++kicks; }
+static void clock_interval_to_deadline(unsigned s, int, uint64_t *d) { *d = s; }
+static void thread_call_enter_delayed(int, uint64_t d) { delay = d; }
+struct NVRMNVDAFramebuffer {
+    bool fStopping = false, fDpyLost = false;
+    bool rmGpuReady() { return ready; }
+    static void hotplugPollFire(void *, void *);
+};
+static NVRMNVDAFramebuffer primary, other, *gFB = &primary, *gFBs[] = {gFB, nullptr, &other};
+''' + src[start:end] + r'''
+int main() {
+    auto poll = [] { delay = 0; NVRMNVDAFramebuffer::hotplugPollFire(nullptr, nullptr); };
+    poll(); assert(!kicks && !delay);
+    other.fDpyLost = true;
+    poll(); assert(kicks == 1 && delay == 10);
+    ready = false;
+    poll(); assert(kicks == 1 && delay == 10);
+    ready = true;
+    poll(); assert(kicks == 2 && delay == 10);
+    other.fStopping = true;
+    poll(); assert(kicks == 2 && !delay);
+    other.fStopping = other.fDpyLost = false;
+    poll(); assert(kicks == 2 && !delay);
+    gHotplugPollSec = 7;
+    poll(); assert(kicks == 3 && delay == 7);
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    binary = pathlib.Path(tmp) / 'poll'
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-x', 'c++', '-', '-o', binary],
+                   input=fixture, text=True, check=True)
+    subprocess.run([binary], check=True)
+print('PASS: disconnected head, GPU standby, reconnect, stop and explicit polling')

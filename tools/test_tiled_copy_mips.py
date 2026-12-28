@@ -12,7 +12,7 @@ R = pathlib.Path(__file__).resolve().parents[1]
 source = (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else R / "plugin/NVMTLObjects.m").read_text()
 METHOD = "- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d offset:"
 HELPER = "static BOOL nvmtl_mips_after_copy(MTLPixelFormat f) {"
-MIPS = re.compile(r"    if \(c && d\.mipmapLevelCount > 1.*?\n    }\n", re.S)
+MIPS = re.compile(r"    if \((?:c && )?d\.mipmapLevelCount > 1.*?\n    }\n", re.S)
 
 
 def block(signature):
@@ -31,9 +31,11 @@ FIXTURE = r'''
 #import <Metal/Metal.h>
 #include <stdio.h>
 #define nvlog(...) (logged++)
-typedef struct { unsigned mips, filled; } nvk_image;
+typedef struct { unsigned mips, filled, bw, bh, bpp; } nvk_image;
+static size_t nvmtl_y422_row_bytes(uint32_t width) { return 2ull * width; }
 typedef struct { int unused; } nvk_queue;
 typedef struct { size_t size; } nvk_buffer;
+static int nvmtl_vk_host_buffer_requires_image_copy(const nvk_buffer *b) { return 1; }
 static int logged, generated, fail, bad;
 static nvk_queue texture_queue;
 static int nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *i) {
@@ -42,7 +44,7 @@ static int nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *i) {
     if (fail) return -1;
     i->filled = (1u << i->mips) - 1; return 0;
 }
-@interface NVMTLTexture : NSObject { @public nvk_image _i; nvk_queue *_q; } @end
+@interface NVMTLTexture : NSObject { @public nvk_image _i; nvk_queue *_q; unsigned _y422; } @end
 @implementation NVMTLTexture
 - (nvk_image *)nvi { return &_i; }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)l withBytes:(const void *)b bytesPerRow:(NSUInteger)n { _i.filled |= 1u << l; }
@@ -50,7 +52,10 @@ static int nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *i) {
 @interface Device : NSObject @end
 @implementation Device
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-    NVMTLTexture *t = [NVMTLTexture new]; t->_i.mips = (unsigned)d.mipmapLevelCount; t->_q = &texture_queue; return t;
+    NVMTLTexture *t = [NVMTLTexture new]; t->_i.mips = (unsigned)d.mipmapLevelCount; t->_q = &texture_queue;
+    t->_i.bpp = d.pixelFormat == MTLPixelFormatRGBA16Float || d.pixelFormat == MTLPixelFormatRGBA16Uint ? 8 : 4;
+    if (d.pixelFormat == MTLPixelFormatBC1_RGBA) { t->_i.bw = t->_i.bh = 4; t->_i.bpp = 8; }
+    return t;
 }
 @end
 @interface NVMTLBuffer : NSObject { @public nvk_buffer _b; NSMutableData *_bytes; Device *_dev; } @end
@@ -69,6 +74,17 @@ static NVMTLTexture *make(MTLPixelFormat f, BOOL mipmapped) {
 }
 static void arm(const char *name, BOOL ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", name); bad += !ok; }
 int main(void) { @autoreleasepool {
+    NVMTLBuffer *b = [NVMTLBuffer new]; b->_b.size = 1440 * 10240; b->_dev = [Device new];
+    b->_bytes = [NSMutableData dataWithLength:b->_b.size];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:512 height:416 mipmapped:NO];
+    NSUInteger offset = 1024 * 10240 + 2048 * 4;
+    arm("bottom right tile ends exactly at buffer end", [b newTiledTextureWithDescriptor:d offset:offset bytesPerRow:10240] != nil);
+    arm("one byte outside the buffer is rejected", ![b newTiledTextureWithDescriptor:d offset:offset+1 bytesPerRow:10240]);
+    arm("row shorter than the tile is rejected", ![b newTiledTextureWithDescriptor:d offset:0 bytesPerRow:2047]);
+    arm("overflowing pitch is rejected", ![b newTiledTextureWithDescriptor:d offset:0 bytesPerRow:NSUIntegerMax]);
+    d.pixelFormat = MTLPixelFormatBC1_RGBA; d.width = 7; d.height = 5;
+    arm("BC1 uses two rows of two blocks", [b newTiledTextureWithDescriptor:d offset:b->_b.size-48 bytesPerRow:32] != nil);
+    arm("partial last BC1 block is rejected", ![b newTiledTextureWithDescriptor:d offset:b->_b.size-47 bytesPerRow:32]);
     NVMTLTexture *t = make(MTLPixelFormatRGBA16Float, YES);
     arm("every level of a mipmapped RGBA16Float copy is filled", t && t->_i.mips == 8 && t->_i.filled == 0xff);
     t = make(MTLPixelFormatRGB10A2Unorm, YES);

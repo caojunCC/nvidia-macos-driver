@@ -58,6 +58,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "../nvrm_edp_backlight.h"
 #include "nvrm-allocation-table.h"
 static IORecursiveLock *startLock();
+static volatile SInt64 gSpareHits, gSpareReady;
 class NVRMCallReference {
     OSObject *owner;
 public:
@@ -128,6 +129,21 @@ static inline uint64_t nvrmSurfaceBudget(uint64_t barLen, SInt64 displayBytes)
     const uint64_t reserve = (uint64_t)displayBytes + margin;
     if (reserve >= barLen) return nvrmVramBudget(barLen);  // pathological (display fills the window) -- fall back
     return barLen - reserve;
+}
+
+static volatile SInt64 gVramBudgetBytes = 0;
+static volatile SInt64 gVramBar1MappedBytes = 0;
+static int gVramUnmappedBar1 = 1;
+static void nvrmfbInstallSysctl(void);
+static inline uint64_t nvrmUnmappedVramBudget(uint64_t vramBytes)
+{
+    constexpr uint64_t kMaxBudget = 4ull << 30;
+    constexpr uint64_t kMinBudget = 512ull << 20;
+    if (!vramBytes) return 1ull << 30;
+    uint64_t quarter = vramBytes / 4;
+    if (quarter > kMaxBudget) return kMaxBudget;
+    if (quarter < kMinBudget) return (vramBytes / 2) > kMinBudget ? kMinBudget : (vramBytes / 2);
+    return quarter;
 }
 
 // EDID base block bytes 21 and 22 hold the panel's physical size in centimetres. macOS wants it in
@@ -607,7 +623,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOService *fPciNub = nullptr;
     IOService *pciNub();
     IOMemoryDescriptor *fBarMem = nullptr; IOMemoryMap *fBarMap = nullptr;
-    void *fBarKva = nullptr; NvU64 fBarLen = 0;
+    void *fBarKva = nullptr; NvU64 fBarLen = 0; NvU64 fVramBytes = 0;
     // Surround (boot-arg nvfbsurround=<mask of framebuffer indices>): this framebuffer is the master of a group of displays that
     // appear as one wide display. fSur[0] is the master itself. See nvrmSurroundPlan.
     struct SurMember { NvKmsKapiDisplay display; NvU32 head; struct NvKmsKapiDisplayMode mode; NvU32 x, w; };
@@ -763,7 +779,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
     static inline volatile SInt32 sFlipLatched[8] = {};
-    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
+    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool &asleep, bool pure, UInt64 cookie);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -898,6 +914,15 @@ public:
 
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+    // Never hand a previously exported surface to another owner. These
+    // mappings have been validated and charged but have never been shared.
+    static constexpr unsigned kSpareCount = 2;
+    NVRMVramRequest fSpare[kSpareCount] = {};
+    unsigned fSpareCount = 0;
+    uint64_t fLastSpareFailure = 0;
+    uint64_t fLastMapFailure = 0;
+    bool     grantSurface(NVRMVramRequest *r);
+    void     replenishFrame();
     bool     vramGrant(struct NVRMVramRequest *r);
     bool     vramRelease(struct NVRMVramRequest *r);
     uint32_t fVramGrantLogged = 0;
@@ -2052,8 +2077,23 @@ static thread_call_t gHotplugPoll = nullptr;
 static uint32_t gHotplugPollSec = 0;
 void NVRMNVDAFramebuffer::hotplugPollFire(thread_call_param_t, thread_call_param_t)
 {
-    hotplugKick();
-    uint64_t d; clock_interval_to_deadline(gHotplugPollSec, kSecondScale, &d);
+    // Without an explicit polling interval, only a confirmed disconnect
+    // arms this timer. A missing reconnect interrupt must not strand the
+    // desktop on a virtual display. Stop once all known heads are back.
+    unsigned seconds = gHotplugPollSec;
+    if (!seconds) {
+        NVRMDisplayGate gate;
+        if (!gate.valid() || !gFB || gFB->fStopping) return;
+        for (auto *fb : gFBs) {
+            if (fb && !fb->fStopping && fb->fDpyLost) {
+                seconds = 10;
+                break;
+            }
+        }
+        if (!seconds) return;
+    }
+    if (gHotplugPollSec || (gFB && gFB->rmGpuReady())) hotplugKick();
+    uint64_t d; clock_interval_to_deadline(seconds, kSecondScale, &d);
     if (gHotplugPoll) thread_call_enter_delayed(gHotplugPoll, d);
 }
 // A member display went away: every display is its own again. All members are back: the group re-forms. Runs on the hot-plug thread.
@@ -2086,7 +2126,7 @@ void NVRMNVDAFramebuffer::surroundCheck()
 void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
 {
     NVRMNVDAFramebuffer *me = gFB;
-    if (!me || !me->fKms || !me->fDev || gNDpy < 0) return;
+    if (!me || me->fStopping || !me->fKms || !me->fDev || gNDpy < 0 || !me->rmGpuReady()) return;
     NvU32 n = 0; NvKmsKapiDisplay handles[NVKMS_KAPI_MAX_CONNECTORS * 2];
     if (!me->fKms->getDisplays(me->fDev, &n, NULL)) return;
     if (n > sizeof handles / sizeof handles[0]) n = sizeof handles / sizeof handles[0];
@@ -2194,6 +2234,11 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
     if (sl) IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
+    if (nnotify && gHotplugPoll && !gHotplugPollSec) {
+        uint64_t deadline;
+        clock_interval_to_deadline(3, kSecondScale, &deadline);
+        thread_call_enter_delayed(gHotplugPoll, deadline);
+    }
     for (unsigned f = 0; f < nnotify; f++) {
         notify[f]->notifyConnectionChanged(500);
         notify[f]->release();
@@ -3136,14 +3181,16 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     // jittered while head 0 (real vblank) was smooth. The latch was only a proxy for "this head has a mode": registering
     // with no mode divided by zero in SetupVBlankRgSemaphoreForApiHead (pixelClock 0). A committed modeset on this head
     // with a non-zero pixel clock, held for ~1 s of ticks, is that condition stated directly.
-    if (me->fModeSet && !me->fConsoleAperture && me->fMode.timings.pixelClockHz) { if (me->fModeSetTicks < 1000) me->fModeSetTicks++; }
+    if (me->fPowerOn && !me->fHeadSlept && me->fModeSet && !me->fConsoleAperture &&
+        me->fMode.timings.pixelClockHz && me->fMode.timings.hTotal && me->fMode.timings.vTotal) { if (me->fModeSetTicks < 1000) me->fModeSetTicks++; }
     else me->fModeSetTicks = 0;
     // A refused registration is tried again (hwVblRetryDue): one try at 60 mode ticks left a display whose head was
     // still settling on the free-running timer for the whole session, its frames beating against the real scan-out.
     // A new mode set starts the tries over.
     me->fVblTicks++;
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
-    if (me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
+    if (me->fHwVblWanted && !me->fHwVblCb && me->fModeSetTicks > 0 &&
+        (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
         me->fHwVblCb = me->fKms->registerVblankIntrCallback(me->fDev, me->fHead, hwVblIntr, (NvU64)(uintptr_t)me);
@@ -3292,9 +3339,10 @@ static IOPMPowerState kFBPowerStates[2] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 };
-static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base)
+static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base, NvU64 *vramBytes)
 {
     *length = 0; *base = 0;
+    if (vramBytes) *vramBytes = 0;
     for (IOService *nub = provider; nub; nub = nub->getProvider()) {
         if (!nub->metaCast("IOPCIDevice")) continue;
         // BAR1 is the largest range after BAR0 (the registers). WAS: the first range of at least 256 MB, so a 64 or
@@ -3308,6 +3356,12 @@ static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base)
         if (best) {
             *length = best->getLength();
             *base = best->getPhysicalSegment(0, 0, kIOMemoryMapperNone);
+        }
+        if (vramBytes) {
+            if (OSNumber *v = OSDynamicCast(OSNumber, nub->getProperty("VRAM,totalsize")))
+                *vramBytes = v->unsigned64BitValue();
+            else if (OSNumber *mb = OSDynamicCast(OSNumber, nub->getProperty("VRAM,totalMB")))
+                *vramBytes = mb->unsigned64BitValue() << 20;
         }
         return;
     }
@@ -3353,15 +3407,22 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fIndex = (unsigned)propU64(provider, "fb-index");
     fConnectNotify = nvrmfbCall(connectNotifyFire, this);
     if (!fConnectNotify) { FBLOG("fb%u: connect notification allocation failed -- refusing to start", fIndex); return false; }
-    nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base);
-    FBLOG("BAR1 metadata: %llu MB at 0x%llx; normal surface budget %llu MB",
+    nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base, &fVramBytes);
+    const bool startUnmapped = gVramUnmappedBar1 && fBarLen && fBarLen <= (512ull << 20);
+    const uint64_t initialBudget = startUnmapped ? nvrmUnmappedVramBudget(fVramBytes) : nvrmVramBudget(fBarLen);
+    gVramBudgetBytes = (SInt64)initialBudget;
+    nvrmfbInstallSysctl();
+    FBLOG("BAR1 metadata: %llu MB at 0x%llx; VRAM %llu MB; surface budget %llu MB (%s)",
           (unsigned long long)(fBarLen >> 20), (unsigned long long)fBar1Base,
-          (unsigned long long)(nvrmVramBudget(fBarLen) >> 20));
+          (unsigned long long)(fVramBytes >> 20), (unsigned long long)(initialBudget >> 20),
+          startUnmapped ? "BAR1-free VRAM" : "BAR1-mapped");
     if (fIndex == 0 && gFB != this) { retain(); gFB = this; }
     if (fIndex == 0 && !gHotplug) gHotplug = nvrmfbCall(hotplugFire, nullptr);
     if (fIndex == 0 && gHotplug && !gHotplugPoll) {
         UInt32 sec = 0;
-        if (PE_parse_boot_argn("nvfbhotplugpoll", &sec, sizeof sec) && nvrmHotplugPollValid(sec)) {
+        if (!PE_parse_boot_argn("nvfbhotplugpoll", &sec, sizeof sec)) {
+            gHotplugPoll = nvrmfbCall(hotplugPollFire, nullptr);
+        } else if (nvrmHotplugPollValid(sec)) {
             gHotplugPollSec = sec; gHotplugPoll = nvrmfbCall(hotplugPollFire, nullptr);
             if (gHotplugPoll) { uint64_t d; clock_interval_to_deadline(sec, kSecondScale, &d); thread_call_enter_delayed(gHotplugPoll, d); }
             FBLOG("hot-plug poll every %u s (nvfbhotplugpoll)", sec);
@@ -3443,10 +3504,22 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fVblTimer = nvrmfbCall(vblFire, this);
     if (fVblTimer) { uint64_t d; clock_interval_to_deadline(16667, kMicrosecondScale, &d); scheduleCall(fVblTimer, d); }
     FBLOG("vbl timer %s", fVblTimer ? "armed (fallback)" : "ALLOCATE FAILED");
-    fHwVblCall = nvrmfbCall(hwVblDeliver, this);
-    UInt32 hwvblArg = 1; PE_parse_boot_argn("nvhwvbl", &hwvblArg, sizeof hwvblArg);
+    // NVKMS 620's TU102 HAL has no RG semaphore callback. Keep an explicit
+    // nvhwvbl override for testing drivers that add support for this device.
+    UInt32 hwvblArg = 1;
+    const bool explicitVbl = PE_parse_boot_argn("nvhwvbl", &hwvblArg, sizeof hwvblArg);
+    if (!explicitVbl) {
+        IOService *nub = pciNub();
+        OSData *id = nub ? OSDynamicCast(OSData, nub->getProperty("device-id")) : nullptr;
+        if (id && id->getLength() >= 2) {
+            const UInt8 *bytes = (const UInt8 *)id->getBytesNoCopy();
+            if ((bytes[0] | (bytes[1] << 8)) == 0x1e07) hwvblArg = 0;
+        }
+    }
+    if (hwvblArg) fHwVblCall = nvrmfbCall(hwVblDeliver, this);
     fHwVblWanted = hwvblArg && fHwVblCall && fKms && fDev && fKms->registerVblankIntrCallback && fHead < 8;
-    FBLOG("hw vblank on head %u: %s", fHead, !hwvblArg ? "OFF (boot-arg nvhwvbl=0) - the timer is the VBL"
+    FBLOG("hw vblank on head %u: %s", fHead, !hwvblArg ? (explicitVbl ? "OFF (boot-arg nvhwvbl=0) - the timer is the VBL"
+                                                     : "TU102 1e07 uses the mode timer (no RG interrupt)")
                                        : fHwVblWanted ? "deferred until NVKMS latches a flip on this head" : "not available - the timer stays the VBL");
     fReflip = nvrmfbCall(reflipFire, this);
     fGpuWake = nvrmfbCall(gpuWakeFire, this);
@@ -3502,6 +3575,16 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
         fStopping = 1;
         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+    }
+    else fStopping = 1;
+    {
+        NVRMDisplayGate gate;
+        if (gate.valid()) {
+            while (fSpareCount) {
+                vramRelease(&fSpare[--fSpareCount]);
+                OSAddAtomic64(-1, &gSpareReady);
+            }
+        }
     }
     if (fHwVblCb && fKms && fDev) {
         fKms->unregisterVblankIntrCallback(fDev, fHead, fHwVblCb); fHwVblCb = nullptr;
@@ -4840,16 +4923,20 @@ static volatile SInt64 gCntGrant, gCntGrantBytes, gCntRelease, gCntReleaseBytes;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
 static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
+
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_frame_ready, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gSpareReady, "unused mapped frames included in mapped bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_frame_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gSpareHits, "required wires rescued by a mapped frame");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grants,        CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrant,        "vramGrant successes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grant_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrantBytes,   "bytes granted");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_releases,      CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRelease,      "vramRelease calls");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_release_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntReleaseBytes, "bytes released");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_budget, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedBudget, "grants refused: BAR1 budget spent");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_frag, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedFrag, "grants refused: free bytes but no hole fits");
-SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_rm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedRm, "grants refused: a hole fits, RM mapping failed");
-static volatile SInt64 gVramBudgetBytes = 0;
-SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the BAR1 grant budget in force");
-SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_rm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedRm, "RM map failures without proven fragmentation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the surface VRAM/BAR1 grant budget in force");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "live granted surface VRAM bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_bar1_mapped_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBar1MappedBytes, "live surface bytes persistently mapped in BAR1");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_unmapped_bar1, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramUnmappedBar1, 0, "1 = small-BAR1 surfaces stay in VRAM without persistent BAR1 mappings");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
@@ -4928,7 +5015,10 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_release_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_budget); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_frag);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_frame_ready);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_frame_hits);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_bar1_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmapped_bar1);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
@@ -4941,23 +5031,116 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
 }
 
+// Keep a full 2560x1440 BGRA size class available for display-pipe wiring.
+// Limit the reserve to a quarter of the budget on very small apertures.
+static inline uint64_t nvrmGrantLimit(uint64_t budget, unsigned flags)
+{
+    if (!(flags & NVRM_VRAM_SMALL_BAR) || !(flags & NVRM_VRAM_OPTIONAL_IMPORT)) return budget;
+    const uint64_t frame = 16ull << 20;
+    return budget - (budget / 4 < frame ? budget / 4 : frame);
+}
+
+// Called under the recursive display gate. Allocate at most one spare per
+// request, separately from the caller's grant. Small imports can otherwise
+// fragment the aperture before the first display power transition.
+static constexpr uint64_t kFrameBytes = 16ull << 20;
+
+void NVRMNVDAFramebuffer::replenishFrame()
+{
+    if (gVramUnmappedBar1 && fBarLen && fBarLen <= (512ull << 20)) return;
+    if (fSpareCount == kSpareCount || !fBarLen || fBarLen > (512ull << 20) ||
+        fSize <= kFrameBytes / 2 || fSize > kFrameBytes || fHeadSlept || fStopping) return;
+    const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    if (budget < (SInt64)(8 * kFrameBytes) ||
+        gVramMappedBytes + gVramParkedBytes > budget - (SInt64)(2 * kFrameBytes)) return;
+    if (fLastSpareFailure) {
+        uint64_t elapsed = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - fLastSpareFailure, &elapsed);
+        if (elapsed < 1000000000ull) return;
+    }
+    NVRMVramRequest frame = {};
+    frame.version = NVRM_VRAM_ABI_VERSION;
+    frame.size = kFrameBytes;
+    if (!vramGrant(&frame)) {
+        fLastSpareFailure = mach_absolute_time();
+        return;
+    }
+    fLastSpareFailure = 0;
+    fSpare[fSpareCount++] = frame;
+    OSAddAtomic64(1, &gSpareReady);
+}
+
+bool NVRMNVDAFramebuffer::grantSurface(NVRMVramRequest *r)
+{
+    NVRMDisplayGate gate;
+    if (!gate.valid() || fStopping || !fDev || !fKms) return false;
+    // On pressure, refill missing frames before admitting more optional
+    // imports. A successful refill is charged by vramGrant just like a wire.
+    r->flags &= ~(NVRM_VRAM_IMPORT_FULL | NVRM_VRAM_UNMAPPED_BAR1 | NVRM_VRAM_SMALL_BAR);
+    r->allocationCookie = 0;
+    r->handle = nullptr;
+    r->kva = nullptr;
+    r->phys = r->actualSize = r->mappedTotal = 0;
+    const bool optional = (r->flags & NVRM_VRAM_OPTIONAL_IMPORT) != 0;
+    const bool unmappedBar1 = gVramUnmappedBar1 && fBarLen && fBarLen <= (512ull << 20);
+    if (optional && !unmappedBar1) {
+        if (fLastMapFailure) {
+            uint64_t elapsed = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - fLastMapFailure, &elapsed);
+            if (elapsed < 1000000000ull) return false;
+            fLastMapFailure = 0;
+        }
+        replenishFrame();
+    }
+    if (vramGrant(r)) {
+        if (!optional && !unmappedBar1) replenishFrame();
+        return true;
+    }
+    // Only a mandatory display-sized wire can consume an emergency frame.
+    // Transfer the original handle and cookie exactly once. It is already
+    // in the allocation table, hole table and mapped-byte counter.
+    if (unmappedBar1 || !fSpareCount || optional ||
+        r->size <= kFrameBytes / 2 || r->size > kFrameBytes) return false;
+    const uint64_t requested = r->size;
+    const unsigned flags = r->flags;
+    *r = fSpare[--fSpareCount];
+    fSpare[fSpareCount] = {};
+    r->size = requested;
+    r->flags |= flags;
+    r->mappedTotal = (uint64_t)(gVramMappedBytes + gVramParkedBytes);
+    OSAddAtomic64(-1, &gSpareReady);
+    OSAddAtomic64(1, &gSpareHits);
+    return true;
+}
+
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     nvrmfbInstallSysctl();
     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
+    if (!r->size || r->size > UINT64_MAX - 0xFFFFull) return false;
     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
-    if (!want) return false;
-    if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
+    const bool unmappedBar1 = gVramUnmappedBar1 && fBarLen && fBarLen <= (512ull << 20);
+    r->flags &= ~(NVRM_VRAM_SMALL_BAR | NVRM_VRAM_UNMAPPED_BAR1);
+    if (!unmappedBar1 && fBarLen && fBarLen <= (512ull << 20)) {
+        r->flags |= NVRM_VRAM_SMALL_BAR;
+        want = nvrmVramSizeClass(want);
+    }
 
-    const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
-    gVramBudgetBytes = budget;
+    const uint64_t total = unmappedBar1 ? nvrmUnmappedVramBudget(fVramBytes) : nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    gVramBudgetBytes = (SInt64)total;
+    const SInt64 budget = unmappedBar1 ? (SInt64)total : (SInt64)nvrmGrantLimit(total, r->flags);
+    // The budget covers many surfaces. A single one must fit the transient
+    // aperture for initialisation; oversized imports use the copy path.
+    if (want > total || (unmappedBar1 && want > fBarLen)) return false;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
     SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
-    if (before + (SInt64)want > budget) {
+    if (before > budget - (SInt64)want) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+        if ((r->flags & NVRM_VRAM_SMALL_BAR) && (r->flags & NVRM_VRAM_OPTIONAL_IMPORT))
+            r->flags |= NVRM_VRAM_IMPORT_FULL;
         // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
         // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
         // eight, then every 256th with the running count, and say once who holds the window: grants against releases
@@ -4966,15 +5149,15 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         const SInt32 nRefused = OSIncrementAtomic(&refused) + 1;
         OSAddAtomic64(1, &gCntRefusedBudget);
         if (nRefused <= 8 || (nRefused & 255) == 0)
-            FBLOG("nvAllocVram(%llu): REFUSED (#%d) — BAR1 budget spent (%lld of %llu bytes). "
-                  "This is the resizable-BAR ceiling, not a VRAM shortage.",
-                  (unsigned long long)want, (int)nRefused, (long long)before, (unsigned long long)budget);
+            FBLOG("nvAllocVram(%llu): REFUSED (#%d) — %s budget spent (%lld of %llu bytes).",
+                  (unsigned long long)want, (int)nRefused, unmappedBar1 ? "VRAM" : "BAR1",
+                  (long long)before, (unsigned long long)budget);
         if (nRefused == 1)
-            FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
+            FBLOG("VRAM/BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, bar1 %lld, console parks %lld bytes "
                   "in %d slots, display %lld, budget %lld, BAR1 %llu",
                   (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
-                  (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
-                  (long long)budget, (unsigned long long)fBarLen);
+                  (long long)gVramMappedBytes, (long long)gVramBar1MappedBytes, (long long)gVramParkedBytes, gNParkedForever,
+                  (long long)gVramDisplayBytes, (long long)budget, (unsigned long long)fBarLen);
         return false;
     }
 
@@ -4989,6 +5172,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         mp.useVideoMemory = NV_TRUE;
         mp.compressible   = &compressible;
         struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+        if (!m && unmappedBar1 && (r->flags & NVRM_VRAM_OPTIONAL_IMPORT)) {
+            mp.type = NVKMS_KAPI_ALLOCATION_TYPE_OFFSCREEN;
+            m = fKms->allocateMemory(fDev, &mp);
+        }
         // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
         // somewhere under the budget, and only these lines can show where.
         if (!m) { FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
@@ -4996,15 +5183,27 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                         (unsigned long long)fBarLen); break; }
         void *k = nullptr;
         if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
+            // A transient mapping is required even for large surfaces. Never
+            // publish uninitialised VRAM. Retry once with a new allocation.
+            if (unmappedBar1 && attempt == 0) {
+                fKms->freeMemory(fDev, m);
+                continue;
+            }
             // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
             // largest hole of the ranges this driver was given (RM's own mappings are not in the table).
             const unsigned long long hole = nvrmHolesLargest(&gVramHoles, fBarLen);
             OSAddAtomic64(1, hole < want ? &gCntRefusedFrag : &gCntRefusedRm);
-            FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu) - "
-                  "largest free hole %llu bytes over %d recorded ranges: %s",
+            // Let optional imports use their copy fallback for one second.
+            // A required wire never sleeps or waits for this cooldown.
+            if (r->flags & NVRM_VRAM_SMALL_BAR) fLastMapFailure = mach_absolute_time();
+            const SInt64 failures = gCntRefusedFrag + gCntRefusedRm;
+            if (failures <= 8 || (failures & 255) == 0) {
+                FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu) - "
+                  "largest free hole upper bound %llu bytes over %d recorded ranges: %s",
                   (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
                   (unsigned long long)fBarLen, hole, gVramHoles.n,
-                  hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "a hole fits, so RM's own mappings hold the rest");
+                  hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "RM mappings untracked");
+            }
             fKms->freeMemory(fDev, m); break;
         }
         NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
@@ -5023,6 +5222,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   attempt, (unsigned long long)p,
                   !p ? "has no physical address" : onScanout ? "OVERLAPS THE SCANOUT" : "OVERLAPS THE CONSOLE");
             if (gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
+                before <= budget - 2 * (SInt64)want &&
                 gVramParkedBytes + (SInt64)want <= nvrmParkCeiling(fBarLen)) {
                 // kept allocated AND mapped: the overlap is judged by the BAR1 address of this mapping, so unmapping
                 // it hands that address straight back and the next allocation lands on the console again (one machine
@@ -5032,6 +5232,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 gParkedForever[gNParkedForever].n = want;
                 gNParkedForever++;
                 OSAddAtomic64((SInt64)want, &gVramParkedBytes);
+                before += (SInt64)want;
             } else {
                 fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); fKms->freeMemory(fDev, m);
                 // A surface larger than the park ceiling (a 3840x2560 desktop is 37.5 MB, the ceiling on a 256 MB BAR1
@@ -5041,7 +5242,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 const NvU64 rEnd = onScanout ? fPhys + fSize : fConsPhys + fConsSize;
                 const NvU64 g = (p && rEnd > p) ? ((rEnd - p) + 0x1FFFFFull) & ~0x1FFFFFull : 0;
                 bool guarded = false;
-                if (g && g < want && gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
+                if (g && g < want && before <= budget - (SInt64)want - (SInt64)g &&
+                    gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
                     gVramParkedBytes + (SInt64)g <= nvrmParkCeiling(fBarLen)) {
                     struct NvKmsKapiAllocateMemoryParams gp; nvu_zero(&gp, sizeof gp);
                     NvU8 gc = 0;
@@ -5058,6 +5260,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                             gParkedForever[gNParkedForever].n = g;
                             gNParkedForever++;
                             OSAddAtomic64((SInt64)g, &gVramParkedBytes);
+                            before += (SInt64)g;
                             guarded = true;
                         } else {
                             fKms->unmapMemory(fDev, gm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, gk); fKms->freeMemory(fDev, gm);
@@ -5073,7 +5276,6 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             continue;
         }
         mem = m; kva = k; phys = p;
-        if (fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
     }
     if (!mem) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5089,25 +5291,40 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         return false;
     }
 
-    nvu_zero_wide(kva, (size_t)want);
-    volatile NvU64 *q = (volatile NvU64 *)kva;
-    q[0] = 0x5A5AA5A5C0FFEE01ull;
-    NvU64 back = q[0];
-    q[0] = 0;
-    if (back != 0x5A5AA5A5C0FFEE01ull) {
-        FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
-              "the aperture is not live; refusing to hand this out",
-              (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem);
-        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        return false;
+    {
+        nvu_zero_wide(kva, (size_t)want);
+        volatile NvU64 *q = (volatile NvU64 *)kva;
+        q[0] = 0x5A5AA5A5C0FFEE01ull;
+        NvU64 back = q[0];
+        q[0] = 0;
+        if (back != 0x5A5AA5A5C0FFEE01ull) {
+            FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
+                  "the aperture is not live; refusing to hand this out",
+                  (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem);
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            return false;
+        }
     }
 
+    if (unmappedBar1) {
+        // Drain the final write-combined zero before relinquishing BAR1.
+        __asm__ __volatile__("sfence" ::: "memory");
+        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+        kva = nullptr;
+        phys = 0;
+    }
     const UInt64 allocationCookie = gAllocations.insert(mem, want);
     if (!allocationCookie) {
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+        if (kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
         fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
+    }
+    if (kva) {
+        OSAddAtomic64((SInt64)want, &gVramBar1MappedBytes);
+        if (fBar1Base && phys >= fBar1Base) nvrmHolesAdd(&gVramHoles, phys - fBar1Base, want);
+    } else if (unmappedBar1) {
+        r->flags |= NVRM_VRAM_UNMAPPED_BAR1;
     }
     r->allocationCookie = allocationCookie;
     advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
@@ -5117,9 +5334,9 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     fVramGrants++;
     OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
     if (fVramGrantLogged < 16) { fVramGrantLogged++;
-        FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
-              fVramGrants, (unsigned long long)want, kva ? "set" : "null",
-              r->mappedTotal, (unsigned long long)budget); }
+        FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM%s — kva %s phys <phys>  [VRAM %llu / %llu, BAR1 %lld]",
+              fVramGrants, (unsigned long long)want, unmappedBar1 ? " (BAR1-free)" : "",
+              kva ? "set" : "null", r->mappedTotal, (unsigned long long)budget, (long long)gVramBar1MappedBytes); }
     return true;
 }
 
@@ -5128,14 +5345,25 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     struct NvKmsKapiMemory *mem = (struct NvKmsKapiMemory *)r->handle;
     if (!mem || !fKms || !fDev) return false;
+    if (!r->actualSize || gAllocations.size(mem, r->allocationCookie) != r->actualSize) return false;
     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
+    const bool hadKva = r->kva != nullptr;
     if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
     fKms->freeMemory(fDev, mem);
+    if (hadKva && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramBar1MappedBytes);
     if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
     if (r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
+    const bool freedFrame = hadKva && r->actualSize == kFrameBytes;
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
+    // Reclaim a contiguous gap before a small allocation can split it.
+    // Use a fresh object because the old one may still have exported aliases.
+    if (freedFrame && !fStopping && fSpareCount < kSpareCount) {
+        fLastMapFailure = 0;
+        fLastSpareFailure = 0;
+        replenishFrame();
+    }
     return true;
 }
 
@@ -5200,20 +5428,22 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         const bool home = (f->flags & 1u) != 0;
         const bool pureHome = home && fModeSet;
         if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
+        bool asleep = false;
         bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, asleep, !home || pureHome, f->allocationCookie);
         f->flipResult = rc;
         // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
+        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : asleep ? kIOReturnNotReady : kIOReturnIOError;
     }
     if (functionName && functionName->isEqualTo(NVRM_FLIP_FN)) {
         struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
+        bool asleep = false;
         bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, asleep, false, f->allocationCookie);
         f->flipResult = rc;
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
+        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : asleep ? kIOReturnNotReady : kIOReturnIOError;
     }
     const char *name = functionName ? functionName->getCStringNoCopy() : "(null)";
     if (!isAlloc && !isFree)
@@ -5226,14 +5456,19 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
               name, r->version, NVRM_VRAM_ABI_VERSION);
         return kIOReturnUnsupported;
     }
-    if (isAlloc) return vramGrant(r)   ? kIOReturnSuccess : kIOReturnNoMemory;
+    if (isAlloc) return grantSurface(r)   ? kIOReturnSuccess : kIOReturnNoMemory;
     return              vramRelease(r) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
-                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+                                   unsigned pitch, int *rcOut, bool &asleep, bool pure, UInt64 cookie)
 {
-    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
+    NVRMDisplayGate gate;
+    if (!gate.valid()) return false;
+    // Serialize this decision with headOff/reflip. The head can wake again
+    // before the caller inspects the result, so return the captured state.
+    asleep = fHeadSlept || !rmGpuReady();
+    if (asleep || fSubmissionFaulted || OSAddAtomic(0, &fStopping)) return false;
     if (mem) {
         const UInt64 bytes = gAllocations.size(mem, cookie);
         if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
